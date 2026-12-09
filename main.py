@@ -536,3 +536,81 @@ async def meus_pedidos(
         integracao["store_id"],
         mes
     )
+
+# WEBHOOKS LGPD - MVP
+import hashlib
+import hmac
+import json
+from fastapi import Request
+
+
+async def receber_lgpd(request, evento):
+    corpo = await request.body()
+
+    assinatura = request.headers.get(
+        "x-linkedstore-hmac-sha256", ""
+    )
+
+    esperada = hmac.new(
+        NUVEMSHOP_CLIENT_SECRET.encode(),
+        corpo,
+        hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(assinatura, esperada):
+        raise HTTPException(401, "Assinatura invalida")
+
+    try:
+        dados = json.loads(corpo)
+        store_id = int(dados["store_id"])
+
+        if store_id <= 0:
+            raise ValueError()
+
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "Dados invalidos")
+
+    identificador = hashlib.sha256(
+        evento.encode() + b":" + corpo
+    ).hexdigest()
+
+    try:
+        supabase.table("lgpd_solicitacoes").upsert(
+            {
+                "store_id": store_id,
+                "evento": evento,
+                "identificador_evento": identificador,
+                "status": "pendente"
+            },
+            on_conflict="identificador_evento",
+            ignore_duplicates=True
+        ).execute()
+
+    except Exception:
+        raise HTTPException(
+            503, "Falha ao registrar solicitacao"
+        )
+
+    return {"status": "recebido"}
+
+
+@app.post("/webhooks/store/redact")
+async def webhook_store_redact(request: Request):
+    return await receber_lgpd(
+        request, "store/redact"
+    )
+
+
+@app.post("/webhooks/customers/redact")
+async def webhook_customers_redact(request: Request):
+    return await receber_lgpd(
+        request, "customers/redact"
+    )
+
+
+@app.post("/webhooks/customers/data_request")
+async def webhook_customers_data_request(request: Request):
+    return await receber_lgpd(
+        request, "customers/data_request"
+    )
+    
