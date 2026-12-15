@@ -237,7 +237,7 @@ def pedido_formatado(pedido):
     return {
         "id": pedido.get("id"),
         "numero": pedido.get("number"),
-        "cliente": "Cliente",
+        "cliente": nome_cliente(pedido),
         "data": data_pedido(pedido),
         "status_pagamento": pedido.get("payment_status"),
         "valor_pago": dinheiro(pedido.get("total")),
