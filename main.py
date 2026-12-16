@@ -920,3 +920,330 @@ async def meus_produtos(
         "produtos": produtos
     }
     
+
+# DASHBOARD COM DADOS REAIS
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+
+FUSO_BRASIL = ZoneInfo("America/Sao_Paulo")
+
+
+def data_local_pedido(pedido):
+    valor = data_pedido(pedido)
+
+    try:
+        data = datetime.fromisoformat(
+            valor.replace("Z", "+00:00")
+        )
+
+        if data.tzinfo is None:
+            data = data.replace(tzinfo=FUSO_BRASIL)
+
+        return data.astimezone(FUSO_BRASIL)
+
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+@app.get("/me/dashboard")
+async def meu_dashboard(
+    periodo: str = Query(default="mes_atual"),
+    loja_id: str = Query(default=None),
+    authorization: str = Header(default="")
+):
+    periodos_validos = (
+        "mes_atual",
+        "mes_passado",
+        "7_dias",
+        "30_dias",
+        "todos"
+    )
+
+    if periodo not in periodos_validos:
+        raise HTTPException(
+            422,
+            "Periodo invalido"
+        )
+
+    usuario_id = await usuario_autenticado(
+        authorization
+    )
+
+    lojas = lojas_do_usuario(usuario_id)
+
+    if not lojas:
+        raise HTTPException(
+            403,
+            "Nenhuma loja vinculada a sua conta"
+        )
+
+    if loja_id:
+        autorizadas = [
+            loja for loja in lojas
+            if str(loja["id"]) == loja_id
+        ]
+
+        if not autorizadas:
+            raise HTTPException(
+                403,
+                "Voce nao tem acesso a esta loja"
+            )
+
+        loja = autorizadas[0]
+
+    else:
+        if len(lojas) != 1:
+            raise HTTPException(
+                400,
+                "Selecione uma loja usando loja_id"
+            )
+
+        loja = lojas[0]
+
+    if not loja.get("nuvemshop_store_id"):
+        raise HTTPException(
+            404,
+            "Loja sem identificador Nuvemshop"
+        )
+
+    integracao = obter_integracao(
+        loja["nuvemshop_store_id"]
+    )
+
+    pedidos = pedidos_validos(
+        await consultar_pedidos(integracao)
+    )
+
+    hoje = datetime.now(FUSO_BRASIL).date()
+    inicio_mes = hoje.replace(day=1)
+
+    inicio = None
+    fim = hoje
+
+    if periodo == "mes_atual":
+        inicio = inicio_mes
+
+    elif periodo == "mes_passado":
+        fim = inicio_mes - timedelta(days=1)
+        inicio = fim.replace(day=1)
+
+    elif periodo == "7_dias":
+        inicio = hoje - timedelta(days=6)
+
+    elif periodo == "30_dias":
+        inicio = hoje - timedelta(days=29)
+
+    selecionados = []
+    faturamento_mes = Decimal("0")
+    pedidos_mes = 0
+    datas_invalidas = 0
+
+    for pedido in pedidos:
+        data = data_local_pedido(pedido)
+
+        if data is None:
+            datas_invalidas += 1
+            continue
+
+        dia = data.date()
+
+        if inicio_mes <= dia <= hoje:
+            faturamento_mes += numero(
+                pedido.get("total")
+            )
+            pedidos_mes += 1
+
+        if dia > fim:
+            continue
+
+        if inicio is not None and dia < inicio:
+            continue
+
+        selecionados.append((pedido, dia))
+
+    faturamento = Decimal("0")
+    frete_total = Decimal("0")
+    descontos = Decimal("0")
+    quantidade_itens = 0
+
+    vendas_diarias = {}
+    ranking = {}
+
+    for pedido, dia in selecionados:
+
+        total = numero(pedido.get("total"))
+
+        faturamento += total
+
+        frete_total += numero(
+            pedido.get("shipping_cost_customer")
+        )
+
+        descontos += numero(
+            pedido.get("discount")
+        )
+
+        chave_dia = dia.isoformat()
+
+        if chave_dia not in vendas_diarias:
+            vendas_diarias[chave_dia] = {
+                "data": chave_dia,
+                "faturamento": Decimal("0"),
+                "pedidos": 0
+            }
+
+        vendas_diarias[chave_dia][
+            "faturamento"
+        ] += total
+
+        vendas_diarias[chave_dia][
+            "pedidos"
+        ] += 1
+
+        for item in pedido.get("products") or []:
+
+            produto = produto_formatado(item)
+
+            quantidade = produto["quantidade"]
+            quantidade_itens += quantidade
+
+            produto_id = produto["produto_id"]
+
+            chave = (
+                str(produto_id)
+                if produto_id is not None
+                else produto["nome"]
+            )
+
+            if chave not in ranking:
+                ranking[chave] = {
+                    "produto_id": produto_id,
+                    "nome": produto["nome"],
+                    "quantidade_vendida": 0,
+                    "valor_bruto": Decimal("0")
+                }
+
+            ranking[chave][
+                "quantidade_vendida"
+            ] += quantidade
+
+            ranking[chave]["valor_bruto"] += (
+                numero(item.get("price"))
+                * quantidade
+            )
+
+    # Inclui dias sem vendas nos graficos.
+
+    inicio_grafico = inicio
+
+    if inicio_grafico is None and selecionados:
+        inicio_grafico = min(
+            dia for _, dia in selecionados
+        )
+
+    if inicio_grafico is not None:
+        dia = inicio_grafico
+
+        while dia <= fim:
+            chave_dia = dia.isoformat()
+
+            if chave_dia not in vendas_diarias:
+                vendas_diarias[chave_dia] = {
+                    "data": chave_dia,
+                    "faturamento": Decimal("0"),
+                    "pedidos": 0
+                }
+
+            dia += timedelta(days=1)
+
+    grafico = [
+        {
+            "data": item["data"],
+            "faturamento": dinheiro(
+                item["faturamento"]
+            ),
+            "pedidos": item["pedidos"]
+        }
+        for item in sorted(
+            vendas_diarias.values(),
+            key=lambda x: x["data"]
+        )
+    ]
+
+    mais_vendidos = sorted(
+        ranking.values(),
+        key=lambda x: x["quantidade_vendida"],
+        reverse=True
+    )
+
+    mais_vendidos = [
+        {
+            "produto_id": item["produto_id"],
+            "nome": item["nome"],
+            "quantidade_vendida":
+                item["quantidade_vendida"],
+            "valor_bruto": dinheiro(
+                item["valor_bruto"]
+            )
+        }
+        for item in mais_vendidos
+    ]
+
+    quantidade_pedidos = len(selecionados)
+
+    return {
+        "sistema": "LUCRA",
+        "loja": integracao["store_id"],
+        "periodo": periodo,
+
+        "data_inicio": (
+            inicio.isoformat()
+            if inicio is not None else None
+        ),
+
+        "data_fim": fim.isoformat(),
+
+        "faturamento": dinheiro(faturamento),
+
+        "pedidos_pagos": quantidade_pedidos,
+
+        "ticket_medio": dinheiro(
+            faturamento / quantidade_pedidos
+        ) if quantidade_pedidos else 0,
+
+        "quantidade_itens": quantidade_itens,
+
+        "itens_por_pedido": round(
+            quantidade_itens / quantidade_pedidos,
+            2
+        ) if quantidade_pedidos else 0,
+
+        "frete_total": dinheiro(frete_total),
+
+        "frete_medio": dinheiro(
+            frete_total / quantidade_pedidos
+        ) if quantidade_pedidos else 0,
+
+        "descontos": dinheiro(descontos),
+
+        "faturamento_mes_atual": dinheiro(
+            faturamento_mes
+        ),
+
+        "pedidos_mes_atual": pedidos_mes,
+
+        "mes_atual": hoje.strftime("%Y-%m"),
+
+        "lucro_estimado": None,
+
+        "lucro_status": "pendente_custos_e_taxas",
+
+        "vendas_diarias": grafico,
+
+        "produtos_mais_vendidos": mais_vendidos,
+
+        "pedidos_com_data_invalida":
+            datas_invalidas
+    }
