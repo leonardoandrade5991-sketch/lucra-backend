@@ -614,3 +614,309 @@ async def webhook_customers_data_request(request: Request):
         request, "customers/data_request"
     )
     
+
+# INTEGRACAO DE PRODUTOS E ESTOQUE
+
+
+async def consultar_produtos(integracao):
+    produtos = []
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        for pagina in range(1, 101):
+            try:
+                resposta = await client.get(
+                    f"https://api.nuvemshop.com.br/v1/{integracao['store_id']}/products",
+                    headers={
+                        "Authentication": f"bearer {integracao['access_token']}",
+                        "User-Agent": "LUCRA (integracao de testes)"
+                    },
+                    params={
+                        "per_page": 200,
+                        "page": pagina
+                    }
+                )
+            except httpx.RequestError:
+                raise HTTPException(
+                    502,
+                    "Falha ao consultar produtos"
+                )
+
+            if resposta.status_code != 200:
+                raise HTTPException(
+                    502,
+                    f"Erro ao consultar produtos: {resposta.status_code}"
+                )
+
+            try:
+                lote = resposta.json()
+            except ValueError:
+                raise HTTPException(
+                    502,
+                    "Resposta invalida de produtos"
+                )
+
+            if not isinstance(lote, list):
+                raise HTTPException(
+                    502,
+                    "Formato inesperado de produtos"
+                )
+
+            produtos.extend(lote)
+
+            if len(lote) < 200:
+                return produtos
+
+    raise HTTPException(
+        503,
+        "Limite de paginacao de produtos atingido"
+    )
+
+
+def texto_produto(valor):
+    if isinstance(valor, dict):
+        return str(
+            valor.get("pt")
+            or next(iter(valor.values()), "")
+        )
+
+    return str(valor or "")
+
+
+def decimal_opcional(valor):
+    if valor is None or valor == "":
+        return None
+
+    try:
+        resultado = Decimal(str(valor))
+
+        if not resultado.is_finite() or resultado < 0:
+            return None
+
+        return resultado
+
+    except (ValueError, TypeError, InvalidOperation):
+        return None
+
+
+def formatar_produto_catalogo(produto):
+    variantes = []
+    estoque_total = 0
+    valor_estoque = Decimal("0")
+    potencial_vendas = Decimal("0")
+    sem_custo = False
+    estoque_ilimitado = False
+    estoque_desconhecido = False
+    sem_preco = False
+
+    for variante in produto.get("variants") or []:
+
+        preco = decimal_opcional(
+            variante.get("price")
+        )
+
+        promocional = decimal_opcional(
+            variante.get("promotional_price")
+        )
+
+        custo = decimal_opcional(
+            variante.get("cost")
+        )
+
+        preco_vigente = (
+            promocional
+            if promocional is not None
+            and promocional > 0
+            and (preco is None or promocional < preco)
+            else preco
+        )
+
+        ilimitado = (
+            variante.get("stock_management") is False
+        )
+
+        estoque = None
+
+        if ilimitado:
+            estoque_ilimitado = True
+        else:
+            quantidade = decimal_opcional(
+                variante.get("stock")
+            )
+
+            if quantidade is not None:
+                estoque = int(quantidade)
+                estoque_total += estoque
+            else:
+                estoque_desconhecido = True
+
+        if custo is None:
+            sem_custo = True
+
+        if preco_vigente is None:
+            sem_preco = True
+
+        if estoque is not None:
+
+            if custo is not None:
+                valor_estoque += estoque * custo
+
+            if preco_vigente is not None:
+                potencial_vendas += (
+                    estoque * preco_vigente
+                )
+
+        variantes.append({
+            "id": variante.get("id"),
+            "sku": variante.get("sku"),
+            "variacoes": [
+                texto_produto(v)
+                for v in variante.get("values") or []
+            ],
+            "estoque": estoque,
+            "estoque_ilimitado": ilimitado,
+            "preco": dinheiro(preco)
+            if preco is not None else None,
+            "preco_promocional": dinheiro(promocional)
+            if promocional is not None else None,
+            "preco_vigente": dinheiro(preco_vigente)
+            if preco_vigente is not None else None,
+            "custo": dinheiro(custo)
+            if custo is not None else None,
+            "custo_cadastrado": custo is not None
+        })
+
+    imagens = produto.get("images") or []
+
+    imagem = (
+        imagens[0].get("src")
+        if imagens else None
+    )
+
+    if not variantes:
+        estoque_desconhecido = True
+        sem_custo = True
+        sem_preco = True
+
+    return {
+        "id": produto.get("id"),
+        "nome": texto_produto(produto.get("name")),
+        "imagem": imagem,
+        "publicado": produto.get("published"),
+        "estoque_total": estoque_total,
+        "estoque_ilimitado": estoque_ilimitado,
+        "estoque_desconhecido": estoque_desconhecido,
+        "valor_estoque": dinheiro(valor_estoque),
+        "potencial_vendas": dinheiro(potencial_vendas),
+        "sem_custo": sem_custo,
+        "sem_preco": sem_preco,
+        "variantes": variantes
+    }
+
+
+@app.get("/me/produtos")
+async def meus_produtos(
+    loja_id: str = Query(default=None),
+    authorization: str = Header(default="")
+):
+    usuario_id = await usuario_autenticado(
+        authorization
+    )
+
+    lojas = lojas_do_usuario(usuario_id)
+
+    if not lojas:
+        raise HTTPException(
+            403,
+            "Nenhuma loja vinculada a sua conta"
+        )
+
+    if loja_id:
+        autorizadas = [
+            loja for loja in lojas
+            if str(loja["id"]) == loja_id
+        ]
+
+        if not autorizadas:
+            raise HTTPException(
+                403,
+                "Voce nao tem acesso a esta loja"
+            )
+
+        loja = autorizadas[0]
+
+    else:
+        if len(lojas) != 1:
+            raise HTTPException(
+                400,
+                "Selecione uma loja usando loja_id"
+            )
+
+        loja = lojas[0]
+
+    if not loja.get("nuvemshop_store_id"):
+        raise HTTPException(
+            404,
+            "Loja sem identificador Nuvemshop"
+        )
+
+    integracao = obter_integracao(
+        loja["nuvemshop_store_id"]
+    )
+
+    catalogo = await consultar_produtos(integracao)
+
+    produtos = [
+        formatar_produto_catalogo(p)
+        for p in catalogo
+    ]
+
+    produtos.sort(
+        key=lambda p: p["nome"].lower()
+    )
+
+    sem_custo = sum(
+        1 for p in produtos if p["sem_custo"]
+    )
+
+    ilimitados = sum(
+        1 for p in produtos
+        if p["estoque_ilimitado"]
+    )
+
+    desconhecidos = sum(
+        1 for p in produtos
+        if p["estoque_desconhecido"]
+    )
+
+    sem_preco = sum(
+        1 for p in produtos if p["sem_preco"]
+    )
+
+    return {
+        "sistema": "LUCRA",
+        "loja": integracao["store_id"],
+        "quantidade_produtos": len(produtos),
+        "unidades_em_estoque": sum(
+            p["estoque_total"] for p in produtos
+        ),
+        "valor_estoque": dinheiro(sum(
+            numero(p["valor_estoque"])
+            for p in produtos
+        )),
+        "potencial_vendas": dinheiro(sum(
+            numero(p["potencial_vendas"])
+            for p in produtos
+        )),
+        "produtos_sem_custo": sem_custo,
+        "produtos_sem_preco": sem_preco,
+        "produtos_estoque_ilimitado": ilimitados,
+        "produtos_estoque_desconhecido": desconhecidos,
+        "valor_estoque_parcial": bool(
+            sem_custo or ilimitados or desconhecidos
+        ),
+        "potencial_vendas_parcial": bool(
+            sem_preco or ilimitados or desconhecidos
+        ),
+        "produtos": produtos
+    }
+    
