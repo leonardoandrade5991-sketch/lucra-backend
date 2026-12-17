@@ -2,6 +2,7 @@
 import os
 import re
 import secrets
+from calendar import monthrange
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -492,8 +493,19 @@ async def meus_pedidos(
 
     integracao = await integracao_do_usuario(authorization, loja_id)
 
+    ano, mes_numero = map(int, mes.split("-"))
+    if ano < 1:
+        raise HTTPException(422, "Ano invalido")
+    ultimo_dia = monthrange(ano, mes_numero)[1]
+    # Inclui os limites de fuso antes de aplicar o filtro mensal existente.
+    filtros = {
+        "payment_status": "paid",
+        "created_at_min": f"{mes}-01T00:00:00+14:00",
+        "created_at_max": f"{mes}-{ultimo_dia:02d}T23:59:59.999999-14:00"
+    }
+
     return resumo_pedidos(
-        await consultar_pedidos(integracao),
+        await consultar_pedidos(integracao, filtros),
         integracao["store_id"],
         mes
     )
