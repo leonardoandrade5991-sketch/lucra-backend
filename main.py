@@ -140,8 +140,9 @@ def lojas_do_usuario(usuario_id):
         raise HTTPException(503, "Falha ao consultar permissoes")
 
 
-async def consultar_pedidos(integracao):
+async def consultar_pedidos(integracao, filtros=None):
     pedidos = []
+    params = {"per_page": 200, **(filtros or {})}
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         for pagina in range(1, 52):
@@ -152,7 +153,7 @@ async def consultar_pedidos(integracao):
                         "Authentication": f"bearer {integracao['access_token']}",
                         "User-Agent": "LUCRA (integracao de testes)"
                     },
-                    params={"per_page": 200, "page": pagina}
+                    params={**params, "page": pagina}
                 )
             except httpx.RequestError:
                 raise HTTPException(502, "Falha de comunicacao com a Nuvemshop")
@@ -1012,10 +1013,6 @@ async def meu_dashboard(
         loja["nuvemshop_store_id"]
     )
 
-    pedidos = pedidos_validos(
-        await consultar_pedidos(integracao)
-    )
-
     hoje = datetime.now(FUSO_BRASIL).date()
     inicio_mes = hoje.replace(day=1)
 
@@ -1034,6 +1031,18 @@ async def meu_dashboard(
 
     elif periodo == "30_dias":
         inicio = hoje - timedelta(days=29)
+
+    filtros = {
+        "payment_status": "paid",
+        "fields": "created_at,status,payment_status,total,shipping_cost_customer,discount,products",
+    }
+    if inicio is not None:
+        # A consulta também precisa dos pedidos do mês atual para a meta.
+        primeiro_dia = min(inicio, inicio_mes)
+        limite = datetime.combine(primeiro_dia, datetime.min.time(), tzinfo=FUSO_BRASIL)
+        filtros["created_at_min"] = (limite - timedelta(seconds=1)).isoformat()
+
+    pedidos = pedidos_validos(await consultar_pedidos(integracao, filtros))
 
     selecionados = []
     faturamento_mes = Decimal("0")
