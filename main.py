@@ -231,6 +231,7 @@ def produto_formatado(produto):
 
 
 def pedido_formatado(pedido):
+    frete_estimado = decimal_opcional(pedido.get("shipping_cost_customer"))
     produtos = [
         produto_formatado(p)
         for p in (pedido.get("products") or [])
@@ -243,6 +244,7 @@ def pedido_formatado(pedido):
         "data": data_pedido(pedido),
         "status_pagamento": pedido.get("payment_status"),
         "valor_pago": dinheiro(pedido.get("total")),
+        "frete_estimado_etiqueta": dinheiro(frete_estimado) if frete_estimado is not None else None,
         "frete_checkout": dinheiro(
             pedido.get("shipping_cost_customer")
         ),
@@ -517,7 +519,8 @@ def resultado_do_pedido(pedido, custos):
             return None
         recebido -= custo * quantidade
 
-    return recebido
+    frete = decimal_opcional(pedido.get("shipping_cost_customer"))
+    return recebido - frete if frete is not None else None
 
 
 async def resumo_resultado(integracao, pedidos):
@@ -542,6 +545,7 @@ async def resumo_resultado(integracao, pedidos):
     return {
         "lucro_estimado": dinheiro(total) if quantidade else None,
         "lucro_medio": dinheiro(total / quantidade) if quantidade else None,
+        "frete_estimado_por_checkout": True,
         "pedidos_calculados": quantidade,
         "pedidos_pendentes": len(pedidos) - quantidade
     }
