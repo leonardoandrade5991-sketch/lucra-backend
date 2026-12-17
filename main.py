@@ -490,6 +490,15 @@ async def meus_pedidos(
 ):
     validar_mes(mes)
 
+    integracao = await integracao_do_usuario(authorization, loja_id)
+
+    return resumo_pedidos(
+        await consultar_pedidos(integracao),
+        integracao["store_id"],
+        mes
+    )
+
+async def integracao_do_usuario(authorization, loja_id):
     usuario_id = await usuario_autenticado(authorization)
     lojas = lojas_do_usuario(usuario_id)
 
@@ -528,15 +537,61 @@ async def meus_pedidos(
             "Loja sem identificador Nuvemshop"
         )
 
-    integracao = obter_integracao(
+    return obter_integracao(
         loja["nuvemshop_store_id"]
     )
 
-    return resumo_pedidos(
-        await consultar_pedidos(integracao),
-        integracao["store_id"],
-        mes
-    )
+
+
+@app.get("/me/pedidos/{pedido_id}/pagamento")
+async def pagamento_do_pedido(
+    pedido_id: int,
+    loja_id: str = Query(default=None),
+    authorization: str = Header(default="")
+):
+    integracao = await integracao_do_usuario(authorization, loja_id)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resposta = await client.get(
+                f"https://api.nuvemshop.com.br/v1/{integracao['store_id']}/orders/{pedido_id}",
+                headers={
+                    "Authentication": f"bearer {integracao['access_token']}",
+                    "User-Agent": "LUCRA (integracao de testes)"
+                },
+                params={"aggregates": "transactions"}
+            )
+    except httpx.RequestError:
+        raise HTTPException(502, "Falha ao consultar pagamento")
+    if resposta.status_code == 404:
+        raise HTTPException(404, "Pedido nao encontrado")
+    if resposta.status_code != 200:
+        raise HTTPException(502, f"Nuvemshop retornou HTTP {resposta.status_code}")
+    try:
+        pedido = resposta.json()
+    except ValueError:
+        raise HTTPException(502, "Resposta invalida da Nuvemshop")
+
+    transacoes = []
+    for transacao in pedido.get("transactions") or []:
+        informacoes = transacao.get("info") or {}
+        cobrancas = informacoes.get("merchant_charges")
+        transacoes.append({
+            "status": transacao.get("status"),
+            "meio": (transacao.get("payment_method") or {}).get("type"),
+            "capturado": transacao.get("captured_amount"),
+            "estornado": transacao.get("refunded_amount"),
+            "cobrancas_lojista": [
+                {"tipo": cobranca.get("type"), "valor": cobranca.get("amount")}
+                for cobranca in cobrancas
+            ] if isinstance(cobrancas, list) else None
+        })
+
+    return {
+        "desconto_pedido": pedido.get("discount"),
+        "transacoes_disponiveis": isinstance(pedido.get("transactions"), list),
+        "transacoes": transacoes
+    }
+
 
 # WEBHOOKS LGPD - MVP
 import hashlib
