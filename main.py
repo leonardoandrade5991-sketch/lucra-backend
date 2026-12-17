@@ -483,6 +483,82 @@ async def minhas_lojas(
     }
 
 
+def valor_transacao_brl(valor):
+    if not isinstance(valor, dict) or valor.get("currency") != "BRL":
+        return None
+    return decimal_opcional(valor.get("value"))
+
+
+def resultado_do_pedido(pedido, custos):
+    transacoes = [
+        t for t in pedido.get("transactions") or []
+        if t.get("status") in ("paid", "partially_refunded", "refunded")
+    ]
+    itens = pedido.get("products") or []
+    if not transacoes or not itens:
+        return None
+
+    recebido = Decimal("0")
+    for transacao in transacoes:
+        capturado = valor_transacao_brl(transacao.get("captured_amount"))
+        estornado = valor_transacao_brl(transacao.get("refunded_amount"))
+        cobrancas = (transacao.get("info") or {}).get("merchant_charges")
+        if capturado is None or estornado is None or not isinstance(cobrancas, list):
+            return None
+        taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas]
+        if not taxas or any(taxa is None for taxa in taxas):
+            return None
+        recebido += capturado - estornado - sum(taxas)
+
+    for item in itens:
+        custo = custos.get(item.get("variant_id"))
+        quantidade = decimal_opcional(item.get("quantity"))
+        if custo is None or quantidade is None:
+            return None
+        recebido -= custo * quantidade
+
+    return recebido
+
+
+async def resumo_resultado(integracao, pedidos):
+    calculados = []
+    if any(pedido.get("transactions") for pedido in pedidos):
+        try:
+            catalogo = await consultar_produtos(integracao)
+        except HTTPException:
+            catalogo = []
+        custos = {
+            v.get("id"): decimal_opcional(v.get("cost"))
+            for produto in catalogo for v in produto.get("variants") or []
+            if v.get("id") is not None
+        }
+        calculados = [
+            resultado for pedido in pedidos
+            if (resultado := resultado_do_pedido(pedido, custos)) is not None
+        ]
+
+    total = sum(calculados, Decimal("0"))
+    quantidade = len(calculados)
+    return {
+        "lucro_estimado": dinheiro(total) if quantidade else None,
+        "lucro_medio": dinheiro(total / quantidade) if quantidade else None,
+        "pedidos_calculados": quantidade,
+        "pedidos_pendentes": len(pedidos) - quantidade
+    }
+
+
+async def consultar_pedidos_com_pagamentos(integracao, filtros):
+    parametros = {**filtros, "aggregates": "transactions"}
+    if "fields" in parametros:
+        parametros["fields"] += ",transactions"
+    try:
+        return await consultar_pedidos(integracao, parametros)
+    except HTTPException as erro:
+        if erro.status_code != 502:
+            raise
+        return await consultar_pedidos(integracao, filtros)
+
+
 @app.get("/me/pedidos")
 async def meus_pedidos(
     mes: str = Query(...),
@@ -504,11 +580,11 @@ async def meus_pedidos(
         "created_at_max": f"{mes}-{ultimo_dia:02d}T23:59:59.999999-14:00"
     }
 
-    return resumo_pedidos(
-        await consultar_pedidos(integracao, filtros),
-        integracao["store_id"],
-        mes
-    )
+    pedidos = await consultar_pedidos_com_pagamentos(integracao, filtros)
+    resumo = resumo_pedidos(pedidos, integracao["store_id"], mes)
+    selecionados = [p for p in pedidos_validos(pedidos) if pertence_ao_mes(p, mes)]
+    resumo.update(await resumo_resultado(integracao, selecionados))
+    return resumo
 
 async def integracao_do_usuario(authorization, loja_id):
     usuario_id = await usuario_autenticado(authorization)
@@ -1109,7 +1185,7 @@ async def meu_dashboard(
         limite = datetime.combine(primeiro_dia, datetime.min.time(), tzinfo=FUSO_BRASIL)
         filtros["created_at_min"] = (limite - timedelta(seconds=1)).isoformat()
 
-    pedidos = pedidos_validos(await consultar_pedidos(integracao, filtros))
+    pedidos = pedidos_validos(await consultar_pedidos_com_pagamentos(integracao, filtros))
 
     selecionados = []
     faturamento_mes = Decimal("0")
@@ -1312,9 +1388,7 @@ async def meu_dashboard(
 
         "mes_atual": hoje.strftime("%Y-%m"),
 
-        "lucro_estimado": None,
-
-        "lucro_status": "pendente_custos_e_taxas",
+        **await resumo_resultado(integracao, [pedido for pedido, _ in selecionados]),
 
         "vendas_diarias": grafico,
 
