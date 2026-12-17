@@ -501,48 +501,64 @@ def resultado_do_pedido(pedido, custos):
         if t.get("status") in ("paid", "partially_refunded", "refunded")
     ]
     itens = pedido.get("products") or []
-    if not transacoes or not itens:
-        return None
+    if not transacoes:
+        return None, "Pagamento sem transação confirmada"
+    if not itens:
+        return None, "Pedido sem itens"
 
     recebido = Decimal("0")
     for transacao in transacoes:
         capturado = valor_transacao_brl(transacao.get("captured_amount"))
         estornado = valor_transacao_brl(transacao.get("refunded_amount"))
         cobrancas = (transacao.get("info") or {}).get("merchant_charges")
-        if capturado is None or estornado is None or not isinstance(cobrancas, list):
-            return None
+        if capturado is None or estornado is None:
+            return None, "Valor capturado ou estornado indisponível"
+        if not isinstance(cobrancas, list):
+            return None, "Taxas não informadas pelo gateway"
         taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas]
         if not taxas or any(taxa is None for taxa in taxas):
-            return None
+            return None, "Taxas não informadas pelo gateway"
         recebido += capturado - estornado - sum(taxas)
 
     for item in itens:
         custo = custos.get(item.get("variant_id"))
         quantidade = decimal_opcional(item.get("quantity"))
-        if custo is None or quantidade is None:
-            return None
+        if custo is None:
+            return None, "Item sem custo cadastrado no catálogo"
+        if quantidade is None:
+            return None, "Quantidade do item indisponível"
         recebido -= custo * quantidade
 
     frete = decimal_opcional(pedido.get("shipping_cost_customer"))
-    return recebido - frete if frete is not None else None
+    if frete is None:
+        return None, "Frete do checkout indisponível"
+    return recebido - frete, None
 
 
 async def resumo_resultado(integracao, pedidos):
     calculados = []
+    pendencias = []
+    custos = {}
+    catalogo_indisponivel = False
     if any(pedido.get("transactions") for pedido in pedidos):
         try:
             catalogo = await consultar_produtos(integracao)
         except HTTPException:
             catalogo = []
+            catalogo_indisponivel = True
         custos = {
             v.get("id"): decimal_opcional(v.get("cost"))
             for produto in catalogo for v in produto.get("variants") or []
             if v.get("id") is not None
         }
-        calculados = [
-            resultado for pedido in pedidos
-            if (resultado := resultado_do_pedido(pedido, custos)) is not None
-        ]
+    for pedido in pedidos:
+        resultado, motivo = resultado_do_pedido(pedido, custos)
+        if resultado is not None:
+            calculados.append(resultado)
+        elif len(pendencias) < 10:
+            if catalogo_indisponivel and motivo == "Item sem custo cadastrado no catálogo":
+                motivo = "Catálogo de custos indisponível"
+            pendencias.append({"numero": pedido.get("number"), "motivo": motivo})
 
     total = sum(calculados, Decimal("0"))
     quantidade = len(calculados)
@@ -551,7 +567,8 @@ async def resumo_resultado(integracao, pedidos):
         "lucro_medio": dinheiro(total / quantidade) if quantidade else None,
         "frete_estimado_por_checkout": True,
         "pedidos_calculados": quantidade,
-        "pedidos_pendentes": len(pedidos) - quantidade
+        "pedidos_pendentes": len(pedidos) - quantidade,
+        "pendencias_resultado": pendencias
     }
 
 
