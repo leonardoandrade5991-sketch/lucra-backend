@@ -210,8 +210,12 @@ def data_pedido(pedido):
 
 
 def pertence_ao_mes(pedido, mes):
-    data = data_pedido(pedido)
-    return isinstance(data, str) and data[:7] == mes
+    data = data_local_pedido(pedido)
+    return (
+        data is not None
+        and data.strftime("%Y-%m") == mes
+        and data.date() <= datetime.now(FUSO_BRASIL).date()
+    )
 
 
 def produto_formatado(produto):
@@ -562,6 +566,16 @@ async def consultar_pedidos_com_pagamentos(integracao, filtros):
         return await consultar_pedidos(integracao, filtros)
 
 
+def filtros_periodo_pedidos(inicio=None, fim=None):
+    filtros = {"payment_status": "paid"}
+    # A margem cobre horários locais antes da seleção pelo fuso da loja.
+    if inicio is not None:
+        filtros["created_at_min"] = f"{inicio}T00:00:00+14:00"
+    if fim is not None:
+        filtros["created_at_max"] = f"{fim}T23:59:59.999999-14:00"
+    return filtros
+
+
 @app.get("/me/pedidos")
 async def meus_pedidos(
     mes: str = Query(...),
@@ -576,14 +590,9 @@ async def meus_pedidos(
     if ano < 1:
         raise HTTPException(422, "Ano invalido")
     ultimo_dia = monthrange(ano, mes_numero)[1]
-    # Inclui os limites de fuso antes de aplicar o filtro mensal existente.
-    filtros = {
-        "payment_status": "paid",
-        "created_at_min": f"{mes}-01T00:00:00+14:00",
-        "created_at_max": f"{mes}-{ultimo_dia:02d}T23:59:59.999999-14:00"
-    }
-
-    pedidos = await consultar_pedidos_com_pagamentos(integracao, filtros)
+    pedidos = await consultar_pedidos_com_pagamentos(
+        integracao, filtros_periodo_pedidos(f"{mes}-01", f"{mes}-{ultimo_dia:02d}")
+    )
     resumo = resumo_pedidos(pedidos, integracao["store_id"], mes)
     selecionados = [p for p in pedidos_validos(pedidos) if pertence_ao_mes(p, mes)]
     resumo.update(await resumo_resultado(integracao, selecionados))
@@ -1178,15 +1187,10 @@ async def meu_dashboard(
     elif periodo == "30_dias":
         inicio = hoje - timedelta(days=29)
 
-    filtros = {
-        "payment_status": "paid",
-        "fields": "created_at,status,payment_status,total,shipping_cost_customer,discount,products",
-    }
-    if inicio is not None:
-        # A consulta também precisa dos pedidos do mês atual para a meta.
-        primeiro_dia = min(inicio, inicio_mes)
-        limite = datetime.combine(primeiro_dia, datetime.min.time(), tzinfo=FUSO_BRASIL)
-        filtros["created_at_min"] = (limite - timedelta(seconds=1)).isoformat()
+    # A consulta também precisa dos pedidos do mês atual para a meta.
+    primeiro_dia = min(inicio, inicio_mes) if inicio is not None else None
+    fim_mes_atual = inicio_mes.replace(day=monthrange(hoje.year, hoje.month)[1])
+    filtros = filtros_periodo_pedidos(primeiro_dia, fim_mes_atual)
 
     pedidos = pedidos_validos(await consultar_pedidos_com_pagamentos(integracao, filtros))
 
