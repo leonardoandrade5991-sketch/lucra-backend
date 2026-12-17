@@ -549,8 +549,7 @@ async def resumo_resultado(integracao, pedidos):
 
 async def consultar_pedidos_com_pagamentos(integracao, filtros):
     parametros = {**filtros, "aggregates": "transactions"}
-    if "fields" in parametros:
-        parametros["fields"] += ",transactions"
+    parametros.pop("fields", None)
     try:
         return await consultar_pedidos(integracao, parametros)
     except HTTPException as erro:
