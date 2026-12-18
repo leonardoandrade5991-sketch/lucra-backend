@@ -184,7 +184,7 @@ async def consultar_pedidos(integracao, filtros=None):
 def pedidos_validos(pedidos):
     return [
         p for p in pedidos
-        if p.get("payment_status") == "paid"
+        if p.get("payment_status") in ("paid", "partially_refunded")
         and p.get("status") != "cancelled"
     ]
 
@@ -235,6 +235,7 @@ def produto_formatado(produto):
 
 
 def pedido_formatado(pedido):
+    receita = receita_confirmada(pedido)
     frete_estimado = decimal_opcional(pedido.get("shipping_cost_customer"))
     produtos = [
         produto_formatado(p)
@@ -247,7 +248,7 @@ def pedido_formatado(pedido):
         "cliente": nome_cliente(pedido),
         "data": data_pedido(pedido),
         "status_pagamento": pedido.get("payment_status"),
-        "valor_pago": dinheiro(pedido.get("total")),
+        "valor_pago": dinheiro(receita) if receita is not None else None,
         "frete_estimado_etiqueta": dinheiro(frete_estimado) if frete_estimado is not None else None,
         "frete_checkout": dinheiro(
             pedido.get("shipping_cost_customer")
@@ -495,31 +496,80 @@ def valor_transacao_brl(valor):
     return decimal_opcional(valor.get("value"))
 
 
-def resultado_do_pedido(pedido, custos):
+def pagamento_confirmado(pedido):
+    status = pedido.get("payment_status")
+    if status not in ("paid", "partially_refunded") or pedido.get("status") == "cancelled":
+        return None, None, "Pagamento não confirmado"
+
     transacoes = [
         t for t in pedido.get("transactions") or []
         if t.get("status") in ("paid", "partially_refunded", "refunded")
     ]
-    itens = pedido.get("products") or []
+    informado = decimal_opcional(pedido.get("total_paid_by_customer"))
     if not transacoes:
-        return None, "Pagamento sem transação confirmada"
+        if status == "paid" and pedido.get("gateway") == "internal":
+            total = informado if informado else decimal_opcional(pedido.get("total"))
+            if total is not None:
+                return total, Decimal("0"), None
+        return None, None, "Pagamento sem transação confirmada"
+
+    capturas = Decimal("0")
+    estornos = Decimal("0")
+    taxas_totais = Decimal("0")
+    faltam_taxas = False
+    for transacao in transacoes:
+        informacoes = transacao.get("info") or {}
+        metodo = transacao.get("payment_method") or {}
+        manual = metodo.get("type") in ("manual", "custom", "internal") or (
+            metodo.get("type") in ("cash", "other")
+            and not transacao.get("payment_provider_id")
+            and not informacoes.get("external_id")
+        )
+        capturado = valor_transacao_brl(transacao.get("captured_amount"))
+        estornado = valor_transacao_brl(transacao.get("refunded_amount"))
+        if estornado is None and transacao.get("status") == "paid":
+            estornado = Decimal("0")
+        if capturado is None or estornado is None or estornado > capturado:
+            return None, None, "Valor capturado ou estornado indisponível"
+        capturas += capturado
+        estornos += estornado
+
+        cobrancas = informacoes.get("merchant_charges")
+        taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas] if isinstance(cobrancas, list) else []
+        if any(taxa is None for taxa in taxas) or (not taxas and not manual):
+            faltam_taxas = True
+        else:
+            taxas_totais += sum(taxas)
+
+    if status == "partially_refunded" and not estornos:
+        return None, None, "Valor do estorno parcial indisponível"
+
+    # O total confirmado pode incluir pagamentos manuais sem transação própria.
+    recebido = (max(capturas, informado) if status == "paid" and informado is not None else capturas) - estornos
+    if faltam_taxas:
+        return recebido, None, "Taxas não informadas pelo gateway"
+    return recebido, taxas_totais, None
+
+
+def receita_confirmada(pedido):
+    recebido, _, _ = pagamento_confirmado(pedido)
+    if recebido is not None:
+        return recebido
+    if pedido.get("payment_status") == "partially_refunded":
+        return None
+    informado = decimal_opcional(pedido.get("total_paid_by_customer"))
+    return informado if informado else decimal_opcional(pedido.get("total"))
+
+
+def resultado_do_pedido(pedido, custos):
+    recebido, taxas, motivo = pagamento_confirmado(pedido)
+    if motivo:
+        return None, motivo
+    itens = pedido.get("products") or []
     if not itens:
         return None, "Pedido sem itens"
 
-    recebido = Decimal("0")
-    for transacao in transacoes:
-        capturado = valor_transacao_brl(transacao.get("captured_amount"))
-        estornado = valor_transacao_brl(transacao.get("refunded_amount"))
-        cobrancas = (transacao.get("info") or {}).get("merchant_charges")
-        if capturado is None or estornado is None:
-            return None, "Valor capturado ou estornado indisponível"
-        if not isinstance(cobrancas, list):
-            return None, "Taxas não informadas pelo gateway"
-        taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas]
-        if not taxas or any(taxa is None for taxa in taxas):
-            return None, "Taxas não informadas pelo gateway"
-        recebido += capturado - estornado - sum(taxas)
-
+    recebido -= taxas
     for item in itens:
         custo = custos.get(item.get("variant_id"))
         quantidade = decimal_opcional(item.get("quantity"))
@@ -540,7 +590,7 @@ async def resumo_resultado(integracao, pedidos):
     pendencias = []
     custos = {}
     catalogo_indisponivel = False
-    if any(pedido.get("transactions") for pedido in pedidos):
+    if pedidos:
         try:
             catalogo = await consultar_produtos(integracao)
         except HTTPException:
@@ -584,7 +634,7 @@ async def consultar_pedidos_com_pagamentos(integracao, filtros):
 
 
 def filtros_periodo_pedidos(inicio=None, fim=None):
-    filtros = {"payment_status": "paid"}
+    filtros = {"payment_status": "any"}
     # A margem cobre horários locais antes da seleção pelo fuso da loja.
     if inicio is not None:
         filtros["created_at_min"] = f"{inicio}T00:00:00+14:00"
@@ -703,7 +753,11 @@ async def pagamento_do_pedido(
             ] if isinstance(cobrancas, list) else None
         })
 
+    recebido, taxas, motivo = pagamento_confirmado(pedido)
     return {
+        "recebido_confirmado": dinheiro(recebido) if recebido is not None else None,
+        "taxas_confirmadas": dinheiro(taxas) if taxas is not None else None,
+        "pendencia_pagamento": motivo,
         "desconto_pedido": pedido.get("discount"),
         "transacoes_disponiveis": isinstance(pedido.get("transactions"), list),
         "transacoes": transacoes
@@ -1227,7 +1281,7 @@ async def meu_dashboard(
 
         if inicio_mes <= dia <= hoje:
             faturamento_mes += numero(
-                pedido.get("total")
+                receita_confirmada(pedido)
             )
             pedidos_mes += 1
 
@@ -1249,7 +1303,7 @@ async def meu_dashboard(
 
     for pedido, dia in selecionados:
 
-        total = numero(pedido.get("total"))
+        total = numero(receita_confirmada(pedido))
 
         faturamento += total
 
