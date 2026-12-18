@@ -745,6 +745,9 @@ async def pagamento_do_pedido(
         transacoes.append({
             "status": transacao.get("status"),
             "meio": (transacao.get("payment_method") or {}).get("type"),
+            "tipo_meio": (transacao.get("payment_method") or {}).get("id"),
+            "tem_provedor": bool(transacao.get("payment_provider_id")),
+            "tem_referencia_externa": bool(informacoes.get("external_id")),
             "capturado": transacao.get("captured_amount"),
             "estornado": transacao.get("refunded_amount"),
             "cobrancas_lojista": [
@@ -759,6 +762,9 @@ async def pagamento_do_pedido(
         "taxas_confirmadas": dinheiro(taxas) if taxas is not None else None,
         "pendencia_pagamento": motivo,
         "desconto_pedido": pedido.get("discount"),
+        "gateway": pedido.get("gateway"),
+        "gateway_nome": pedido.get("gateway_name"),
+        "total_pago_nuvemshop": pedido.get("total_paid_by_customer"),
         "transacoes_disponiveis": isinstance(pedido.get("transactions"), list),
         "transacoes": transacoes
     }
