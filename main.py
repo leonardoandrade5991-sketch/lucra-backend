@@ -594,17 +594,17 @@ def resultado_do_pedido(pedido, custos):
     return recebido - frete, None
 
 
-async def resumo_resultado(integracao, pedidos):
+async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indisponivel=False):
     calculados = []
     pendencias = []
     custos = {}
-    catalogo_indisponivel = False
     if pedidos:
-        try:
-            catalogo = await consultar_produtos(integracao)
-        except HTTPException:
-            catalogo = []
-            catalogo_indisponivel = True
+        if catalogo is None:
+            try:
+                catalogo = await consultar_produtos(integracao)
+            except HTTPException:
+                catalogo = []
+                catalogo_indisponivel = True
         custos = {
             v.get("id"): decimal_opcional(v.get("cost"))
             for produto in catalogo for v in produto.get("variants") or []
@@ -1183,6 +1183,100 @@ def data_local_pedido(pedido):
         return None
 
 
+# Ranking por produto: catálogo identifica produto pai e variações.
+def ranking_id(valor):
+    return str(valor) if valor not in (None, "", 0, "0") else None
+
+
+def indices_ranking(catalogo):
+    produtos = {}
+    variantes = {}
+    for produto in catalogo:
+        pid = ranking_id(produto.get("id"))
+        if pid is None:
+            continue
+        produtos[pid] = produto
+        for variante in produto.get("variants") or []:
+            vid = ranking_id(variante.get("id"))
+            if vid is not None:
+                variantes[vid] = (pid, variante)
+    return produtos, variantes
+
+
+def nome_base_ranking(nome):
+    # Só remove sufixos inequívocos de tamanho; preserva modelos e demais atributos.
+    return re.sub(
+        r"\s*\((?:PP|P|M|G|GG|XG|XGG|XS|S|L|XL|XXL|XXXL|\d{1,2})(?:\s*[,/]\s*(?:PP|P|M|G|GG|XG|XGG|XS|S|L|XL|XXL|XXXL|\d{1,2}))*\)\s*$",
+        "", nome, flags=re.IGNORECASE
+    ).strip() or nome
+
+
+def acumular_ranking(ranking, item, produto, produtos, variantes):
+    pid = ranking_id(produto["produto_id"])
+    vid = ranking_id(produto["variante_id"])
+    registro_variante = variantes.get(vid)
+    # O ID da variante é único no catálogo e recupera o pai mesmo se o pedido não o informar.
+    if registro_variante and (pid is None or pid not in produtos):
+        pid = registro_variante[0]
+    catalogado = produtos.get(pid) or {}
+    nome_historico = produto["nome"]
+    nome = texto_produto(catalogado.get("name")) or (
+        nome_base_ranking(nome_historico) if pid else nome_historico
+    )
+    fotos = catalogado.get("images") or []
+    imagem = fotos[0].get("src") if fotos else None
+    chave = ("produto", pid) if pid else (
+        ("variante_sem_pai", vid) if vid else ("nome_sem_id", nome_historico)
+    )
+    acumulado = ranking.setdefault(chave, {
+        "produto_id": catalogado.get("id") if catalogado else pid,
+        "nome": nome,
+        "imagem": imagem,
+        "quantidade_vendida": 0,
+        "valor_bruto": Decimal("0"),
+        "variacoes": {}
+    })
+    variante = registro_variante[1] if registro_variante and registro_variante[0] == pid else {}
+    valores = [texto_produto(v) for v in variante.get("values") or []]
+    rotulo = " / ".join(v for v in valores if v)
+    if not rotulo and nome_historico.startswith(nome + " (") and nome_historico.endswith(")"):
+        rotulo = nome_historico[len(nome) + 2:-1]
+    if not rotulo:
+        rotulo = f"Variação #{vid}" if vid else "Variação não identificada"
+    chave_variante = ("id", vid) if vid else ("nome", nome_historico)
+    detalhe = acumulado["variacoes"].setdefault(chave_variante, {
+        "variante_id": vid,
+        "nome": rotulo,
+        "quantidade_vendida": 0,
+        "valor_bruto": Decimal("0")
+    })
+    quantidade = produto["quantidade"]
+    bruto = numero(item.get("price")) * quantidade
+    for registro in (acumulado, detalhe):
+        registro["quantidade_vendida"] += quantidade
+        registro["valor_bruto"] += bruto
+
+
+def resultado_ranking(ranking):
+    def formato(registro):
+        return {**registro, "valor_bruto": dinheiro(registro["valor_bruto"])}
+    return [
+        {
+            **formato(produto),
+            "variacoes": [
+                formato(v) for v in sorted(
+                    produto["variacoes"].values(),
+                    key=lambda v: (-v["quantidade_vendida"], v["nome"])
+                )
+            ]
+        }
+        for produto in sorted(
+            ranking.values(),
+            key=lambda p: (-p["quantidade_vendida"], p["nome"])
+        )
+    ]
+
+
 @app.get("/me/dashboard")
 async def meu_dashboard(
     periodo: str = Query(default="mes_atual"),
@@ -1310,6 +1404,15 @@ async def meu_dashboard(
     vendas_diarias = {}
     ranking = {}
 
+    catalogo = []
+    catalogo_indisponivel = False
+    if selecionados:
+        try:
+            catalogo = await consultar_produtos(integracao)
+        except HTTPException:
+            catalogo_indisponivel = True
+    produtos_ranking, variantes_ranking = indices_ranking(catalogo)
+
     for pedido, dia in selecionados:
 
         total = numero(receita_confirmada(pedido))
@@ -1348,30 +1451,7 @@ async def meu_dashboard(
             quantidade = produto["quantidade"]
             quantidade_itens += quantidade
 
-            produto_id = produto["produto_id"]
-
-            chave = (
-                str(produto_id)
-                if produto_id is not None
-                else produto["nome"]
-            )
-
-            if chave not in ranking:
-                ranking[chave] = {
-                    "produto_id": produto_id,
-                    "nome": produto["nome"],
-                    "quantidade_vendida": 0,
-                    "valor_bruto": Decimal("0")
-                }
-
-            ranking[chave][
-                "quantidade_vendida"
-            ] += quantidade
-
-            ranking[chave]["valor_bruto"] += (
-                numero(item.get("price"))
-                * quantidade
-            )
+            acumular_ranking(ranking, item, produto, produtos_ranking, variantes_ranking)
 
     # Inclui dias sem vendas nos graficos.
 
@@ -1411,24 +1491,7 @@ async def meu_dashboard(
         )
     ]
 
-    mais_vendidos = sorted(
-        ranking.values(),
-        key=lambda x: x["quantidade_vendida"],
-        reverse=True
-    )
-
-    mais_vendidos = [
-        {
-            "produto_id": item["produto_id"],
-            "nome": item["nome"],
-            "quantidade_vendida":
-                item["quantidade_vendida"],
-            "valor_bruto": dinheiro(
-                item["valor_bruto"]
-            )
-        }
-        for item in mais_vendidos
-    ]
+    mais_vendidos = resultado_ranking(ranking)
 
     quantidade_pedidos = len(selecionados)
 
@@ -1475,7 +1538,10 @@ async def meu_dashboard(
 
         "mes_atual": hoje.strftime("%Y-%m"),
 
-        **await resumo_resultado(integracao, [pedido for pedido, _ in selecionados]),
+        **await resumo_resultado(
+            integracao, [pedido for pedido, _ in selecionados],
+            catalogo=catalogo, catalogo_indisponivel=catalogo_indisponivel
+        ),
 
         "vendas_diarias": grafico,
 
