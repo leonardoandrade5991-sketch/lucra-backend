@@ -594,7 +594,118 @@ def resultado_do_pedido(pedido, custos):
     return recebido - frete, None
 
 
-async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indisponivel=False):
+
+def analises_vendas(pedidos, custos):
+    import unicodedata
+    from collections import defaultdict
+
+    def normalizar(v):
+        return "".join(c for c in unicodedata.normalize("NFKD", str(v or "").strip().lower()) if not unicodedata.combining(c))
+
+    estados = "AC:Acre|AL:Alagoas|AP:Amapá|AM:Amazonas|BA:Bahia|CE:Ceará|DF:Distrito Federal|ES:Espírito Santo|GO:Goiás|MA:Maranhão|MT:Mato Grosso|MS:Mato Grosso do Sul|MG:Minas Gerais|PA:Pará|PB:Paraíba|PR:Paraná|PE:Pernambuco|PI:Piauí|RJ:Rio de Janeiro|RN:Rio Grande do Norte|RS:Rio Grande do Sul|RO:Rondônia|RR:Roraima|SC:Santa Catarina|SP:São Paulo|SE:Sergipe|TO:Tocantins"
+    ufs = {}
+    for item in estados.split("|"):
+        uf, nome = item.split(":")
+        ufs[normalizar(uf)] = ufs[normalizar(nome)] = nome
+    metodos = {"pix":"Pix","credit_card":"Cartão de crédito","credit card":"Cartão de crédito","debit_card":"Cartão de débito","debit card":"Cartão de débito","boleto":"Boleto","wire_transfer":"Transferência","bank_debit":"Débito bancário","wallet":"Carteira digital","cash":"Dinheiro","ticket":"Pagamento em dinheiro","manual":"Manual","custom":"Personalizado","internal":"Interno","other":"Outros"}
+    def metodo(p):
+        transacoes = [t for t in p.get("transactions") or [] if t.get("status") in ("paid","partially_refunded")]
+        tipos = {metodos.get(normalizar((t.get("payment_method") or {}).get("type")), "Não informado") for t in transacoes}
+        if len(tipos) > 1 or p.get("gateway") == "multiple":
+            return "Múltiplas formas"
+        if tipos and "Não informado" not in tipos:
+            return next(iter(tipos))
+        return metodos.get(normalizar((p.get("payment_details") or {}).get("method")), "Não informado")
+
+    def grupo():
+        return {"pedidos":0,"itens":0,"receita":Decimal(0),"receitas":0,"lucro":Decimal(0),"lucros":0,"frete":Decimal(0),"fretes":0,"taxas":Decimal(0),"taxas_count":0,"sem_frete":0,"primeira":None,"ultima":None}
+    grupos = {k:defaultdict(grupo) for k in ("clientes","regioes","cidades","pagamentos","envios","parcelas")}
+    produtos = {}
+    sem_cliente = 0
+    for p in pedidos:
+        receita = receita_confirmada(p)
+        lucro, _ = resultado_do_pedido(p, custos)
+        _, taxa, _ = pagamento_confirmado(p)
+        frete = decimal_opcional(p.get("shipping_cost_customer"))
+        itens = sum(int(i.get("quantity") or 0) for i in p.get("products") or [])
+        data = data_local_pedido(p)
+        dia = data.date().isoformat() if data else None
+        address = p.get("shipping_address") or {}
+        estado_raw = str(address.get("province") or "").strip()
+        estado = ufs.get(normalizar(estado_raw), estado_raw or "Não informado")
+        cidade = str(address.get("city") or "").strip()
+        envio = str(p.get("shipping_option") or p.get("shipping") or "").strip()
+        if not envio or normalizar(envio) in ("nao informado","no informado"):
+            envio = "Retirada" if p.get("shipping_pickup_type") == "pickup" else "Não informado"
+        cliente = p.get("customer") or {}
+        identidade = cliente.get("id")
+        email = str(cliente.get("email") or p.get("contact_email") or "").strip().lower()
+        identidade = ("id:"+str(identidade)) if identidade else (("email:"+email) if email else None)
+        pagamento = metodo(p)
+        chaves = {"regioes":estado,"cidades":(normalizar(cidade),estado),"pagamentos":pagamento,"envios":envio}
+        if identidade:
+            chaves["clientes"] = identidade
+        else:
+            sem_cliente += 1
+        if pagamento == "Cartão de crédito":
+            parcelas = (p.get("payment_details") or {}).get("installments")
+            try:
+                parcelas = int(parcelas)
+                if parcelas < 1: parcelas = None
+            except (ValueError, TypeError):
+                parcelas = None
+            chaves["parcelas"] = str(parcelas)+"x" if parcelas else "Não informado"
+        for categoria, chave in chaves.items():
+            g = grupos[categoria][chave]
+            g["nome"] = nome_cliente(p) if categoria=="clientes" else (cidade+" · "+estado if categoria=="cidades" and cidade else ("Cidade não informada · "+estado if categoria=="cidades" else chave))
+            g["pedidos"] += 1
+            g["itens"] += itens
+            if receita is not None:
+                g["receita"] += receita
+                g["receitas"] += 1
+            if lucro is not None:
+                g["lucro"] += lucro
+                g["lucros"] += 1
+            if frete is not None:
+                g["frete"] += frete
+                g["fretes"] += 1
+                g["sem_frete"] += int(frete==0)
+            if taxa is not None:
+                g["taxas"] += taxa
+                g["taxas_count"] += 1
+            if dia:
+                g["primeira"] = min(g["primeira"] or dia, dia)
+                g["ultima"] = max(g["ultima"] or dia, dia)
+        for i in p.get("products") or []:
+            pid = i.get("product_id")
+            nome_var = produto_formatado(i)["nome"]
+            nome = i.get("name_without_variants") or re.sub(r"\s*\([^()]+\)\s*$", "", nome_var)
+            if not pid:
+                continue
+            g = produtos.setdefault(pid, {"nome":str(nome),"itens":0,"valor_bruto":Decimal(0),"variantes":{}})
+            q = int(i.get("quantity") or 0)
+            valor = numero(i.get("price"))*q
+            g["itens"] += q
+            g["valor_bruto"] += valor
+            v = g["variantes"].setdefault(str(i.get("variant_id") or nome_var), {"nome":nome_var,"itens":0,"valor_bruto":Decimal(0)})
+            v["itens"] += q
+            v["valor_bruto"] += valor
+
+    def finalizar(g):
+        n = g["pedidos"]
+        return {**g, "receita":dinheiro(g["receita"]) if g["receitas"] else None,
+                "lucro":dinheiro(g["lucro"]) if g["lucros"] else None,
+                "frete":dinheiro(g["frete"]) if g["fretes"] else None,
+                "taxas":dinheiro(g["taxas"]) if g["taxas_count"] else None,
+                "ticket":dinheiro(g["receita"]/n) if g["receitas"]==n and n else None,
+                "margem":round(float(g["lucro"]/g["receita"]*100),2) if g["lucros"]==n and g["receitas"]==n and g["receita"]>0 else None}
+    resposta = {k:[finalizar(g) for g in v.values()] for k,v in grupos.items()}
+    resposta["produtos"] = [{**g,"valor_bruto":dinheiro(g["valor_bruto"]),"variantes":[{**v,"valor_bruto":dinheiro(v["valor_bruto"])} for v in g["variantes"].values()]} for g in produtos.values()]
+    resposta["estados_sem_pedidos"] = sorted(set(ufs.values()) - {g["nome"] for g in resposta["regioes"]})
+    resposta["pedidos_sem_cliente"] = sem_cliente
+    return resposta
+
+async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indisponivel=False, incluir_analises=False):
     calculados = []
     pendencias = []
     custos = {}
@@ -627,7 +738,8 @@ async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indispon
         "frete_estimado_por_checkout": True,
         "pedidos_calculados": quantidade,
         "pedidos_pendentes": len(pedidos) - quantidade,
-        "pendencias_resultado": pendencias
+        "pendencias_resultado": pendencias,
+        **({"analises": analises_vendas(pedidos, custos)} if incluir_analises else {})
     }
 
 
@@ -671,7 +783,7 @@ async def meus_pedidos(
     )
     resumo = resumo_pedidos(pedidos, integracao["store_id"], mes)
     selecionados = [p for p in pedidos_validos(pedidos) if pertence_ao_mes(p, mes)]
-    resumo.update(await resumo_resultado(integracao, selecionados))
+    resumo.update(await resumo_resultado(integracao, selecionados, incluir_analises=True))
     return resumo
 
 async def integracao_do_usuario(authorization, loja_id):
