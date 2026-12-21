@@ -1398,6 +1398,8 @@ async def meu_dashboard(
     periodos_validos = (
         "mes_atual",
         "mes_passado",
+        "semana_atual",
+        "hoje",
         "7_dias",
         "30_dias",
         "todos"
@@ -1466,6 +1468,12 @@ async def meu_dashboard(
     elif periodo == "mes_passado":
         fim = inicio_mes - timedelta(days=1)
         inicio = fim.replace(day=1)
+
+    elif periodo == "semana_atual":
+        inicio = hoje - timedelta(days=hoje.weekday())
+
+    elif periodo == "hoje":
+        inicio = hoje
 
     elif periodo == "7_dias":
         inicio = hoje - timedelta(days=6)
