@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from supabase import create_client
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -24,6 +25,7 @@ NUVEMSHOP_CLIENT_ID = os.environ["NUVEMSHOP_CLIENT_ID"]
 NUVEMSHOP_CLIENT_SECRET = os.environ["NUVEMSHOP_CLIENT_SECRET"]
 
 app = FastAPI(title="LUCRA API", version="0.9.0")
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=3)
 
 app.add_middleware(
     CORSMiddleware,
