@@ -1,8 +1,8 @@
-
 import os
 import re
 import secrets
 from calendar import monthrange
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -773,31 +773,43 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
 
 @app.get("/me/pedidos")
 async def meus_pedidos(
-    mes: str = Query(...),
+    mes: str = Query(default=None),
+    inicio: date = Query(default=None),
+    fim: date = Query(default=None),
     loja_id: str = Query(default=None),
     lista_completa: bool = Query(default=False),
     authorization: str = Header(default="")
 ):
-    validar_mes(mes)
+    intervalo = inicio is not None or fim is not None
+    if intervalo:
+        if not lista_completa or inicio is None or fim is None or inicio > fim:
+            raise HTTPException(422, "Selecione um intervalo válido")
+        fim = min(fim, datetime.now(FUSO_BRASIL).date())
+    else:
+        if mes is None:
+            raise HTTPException(422, "Informe o mês dos pedidos")
+        validar_mes(mes)
+        ano, mes_numero = map(int, mes.split("-"))
+        if ano < 1:
+            raise HTTPException(422, "Ano invalido")
+        inicio = date(ano, mes_numero, 1)
+        fim = min(date(ano, mes_numero, monthrange(ano, mes_numero)[1]), datetime.now(FUSO_BRASIL).date())
 
     integracao = await integracao_do_usuario(authorization, loja_id)
-
-    ano, mes_numero = map(int, mes.split("-"))
-    if ano < 1:
-        raise HTTPException(422, "Ano invalido")
-    ultimo_dia = monthrange(ano, mes_numero)[1]
-    pedidos = await consultar_pedidos_com_pagamentos(
-        integracao, filtros_periodo_pedidos(f"{mes}-01", f"{mes}-{ultimo_dia:02d}")
-    )
-    resumo = resumo_pedidos(pedidos, integracao["store_id"], mes)
-    selecionados = [p for p in pedidos_validos(pedidos) if pertence_ao_mes(p, mes)]
+    pedidos = (await consultar_pedidos_com_pagamentos(integracao, filtros_periodo_pedidos(inicio, fim))
+               if inicio <= fim else [])
+    pedidos_do_periodo = []
+    for pedido in pedidos:
+        data = data_local_pedido(pedido)
+        if data is not None and inicio <= data.date() <= fim:
+            pedidos_do_periodo.append(pedido)
+    resumo = {} if intervalo else resumo_pedidos(pedidos_do_periodo, integracao["store_id"], mes)
+    selecionados = pedidos_validos(pedidos_do_periodo)
     detalhes = {} if lista_completa else None
     resumo.update(await resumo_resultado(integracao, selecionados, incluir_analises=not lista_completa, detalhes=detalhes))
     if lista_completa:
         lista = []
-        for pedido in pedidos:
-            if not pertence_ao_mes(pedido, mes):
-                continue
+        for pedido in (selecionados if intervalo else pedidos_do_periodo):
             item = pedido_formatado(pedido)
             resultado, motivo = detalhes.get(item["id"], (None, None))
             estorno = sum((valor_transacao_brl(t.get("refunded_amount")) or Decimal("0")
