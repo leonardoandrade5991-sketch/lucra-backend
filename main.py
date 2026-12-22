@@ -776,6 +776,33 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
     return filtros
 
 
+@app.get("/me/produtos/vendas")
+async def vendas_por_produto(
+    inicio: date = Query(default=None),
+    fim: date = Query(default=None),
+    authorization: str = Header(default="")
+):
+    if (inicio is None) != (fim is None) or (inicio is not None and inicio > fim):
+        raise HTTPException(422, "Selecione um intervalo válido")
+    integracao = await integracao_do_usuario(authorization, None)
+    hoje = datetime.now(FUSO_BRASIL).date()
+    ultimo_dia = min(fim, hoje) if fim else hoje
+    vendas = {}
+    if inicio is not None and inicio > ultimo_dia:
+        return {"unidades": vendas}
+    filtros = filtros_periodo_pedidos(inicio, ultimo_dia)
+    for pedido in pedidos_validos(await consultar_pedidos(integracao, filtros)):
+        data = data_local_pedido(pedido)
+        if data is None or data.date() > ultimo_dia or (inicio and data.date() < inicio):
+            continue
+        for item in pedido.get("products") or []:
+            produto_id = item.get("product_id")
+            if produto_id is not None:
+                chave = str(produto_id)
+                vendas[chave] = vendas.get(chave, 0) + int(item.get("quantity") or 0)
+    return {"unidades": vendas}
+
+
 @app.get("/me/pedidos")
 async def meus_pedidos(
     mes: str = Query(default=None),
