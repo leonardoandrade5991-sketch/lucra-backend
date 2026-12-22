@@ -798,16 +798,37 @@ async def vendas_por_regiao(
     integracao = await integracao_do_usuario(authorization, None)
     fim = min(fim, datetime.now(FUSO_BRASIL).date())
     estados = {}
+
+    def frete_medio(item):
+        return dinheiro(item["frete"] / item["fretes"]) if item["fretes"] else None
+
     pedidos = await consultar_pedidos_com_pagamentos(integracao, filtros_periodo_pedidos(inicio, fim)) if inicio <= fim else []
     for pedido in pedidos_validos(pedidos):
         data = data_local_pedido(pedido)
         if data is None or not inicio <= data.date() <= fim:
             continue
         estado, cidade = destino_entrega(pedido)
-        grupo = estados.setdefault(estado, {"nome": estado, "pedidos": 0, "receita": Decimal("0"), "parcial": False, "cidades": {}})
+        grupo = estados.setdefault(estado, {"nome": estado, "pedidos": 0, "receita": Decimal("0"), "parcial": False, "cidades": {},
+                                            "envios": {}, "frete": Decimal("0"), "fretes": 0})
         municipio = grupo["cidades"].setdefault(normalizar_regiao(cidade), {
             "nome": cidade or "Cidade não informada", "pedidos": 0, "receita": Decimal("0"), "parcial": False,
         })
+        modalidade = str(pedido.get("shipping_option") or pedido.get("shipping") or "").strip()
+        chave_envio = normalizar_regiao(modalidade)
+        retirada = pedido.get("shipping_pickup_type") == "pickup" or chave_envio.startswith(("retirada", "retirar"))
+        if retirada:
+            modalidade, chave_envio = "Retirada", "retirada"
+        elif chave_envio in ("", "nao informado", "no informado"):
+            modalidade, chave_envio = "Forma de envio não informada", ""
+        envio = grupo["envios"].setdefault(chave_envio, {
+            "nome": modalidade, "pedidos": 0, "frete": Decimal("0"), "fretes": 0,
+        })
+        envio["pedidos"] += 1
+        frete = None if retirada else decimal_opcional(pedido.get("shipping_cost_customer"))
+        if frete is not None:
+            for item in (grupo, envio):
+                item["frete"] += frete
+                item["fretes"] += 1
         recebido = receita_confirmada(pedido)
         for item in (grupo, municipio):
             item["pedidos"] += 1
@@ -816,9 +837,17 @@ async def vendas_por_regiao(
             else:
                 item["receita"] += recebido
     return {"estados": [
-        {**grupo, "receita": dinheiro(grupo["receita"]), "cidades": [
-            {**cidade, "receita": dinheiro(cidade["receita"])} for cidade in grupo["cidades"].values()
-        ]}
+        {
+            "nome": grupo["nome"], "pedidos": grupo["pedidos"], "parcial": grupo["parcial"],
+            "receita": dinheiro(grupo["receita"]), "frete_medio": frete_medio(grupo),
+            "cidades": [
+                {**cidade, "receita": dinheiro(cidade["receita"])} for cidade in grupo["cidades"].values()
+            ],
+            "envios": [
+                {"nome": envio["nome"], "pedidos": envio["pedidos"], "frete_medio": frete_medio(envio)}
+                for envio in grupo["envios"].values()
+            ],
+        }
         for grupo in estados.values()
     ]}
 
