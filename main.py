@@ -615,18 +615,32 @@ def metodo_pagamento(p):
     return metodos.get(normalizar((p.get("payment_details") or {}).get("method")), "Não informado")
 
 
-def analises_vendas(pedidos, custos):
+def normalizar_regiao(v):
     import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", str(v or "").strip().lower()) if not unicodedata.combining(c))
+
+
+ESTADOS_ENTREGA = "AC:Acre|AL:Alagoas|AP:Amapá|AM:Amazonas|BA:Bahia|CE:Ceará|DF:Distrito Federal|ES:Espírito Santo|GO:Goiás|MA:Maranhão|MT:Mato Grosso|MS:Mato Grosso do Sul|MG:Minas Gerais|PA:Pará|PB:Paraíba|PR:Paraná|PE:Pernambuco|PI:Piauí|RJ:Rio de Janeiro|RN:Rio Grande do Norte|RS:Rio Grande do Sul|RO:Rondônia|RR:Roraima|SC:Santa Catarina|SP:São Paulo|SE:Sergipe|TO:Tocantins"
+UFS_ENTREGA = {
+    normalizar_regiao(chave): nome
+    for estado in ESTADOS_ENTREGA.split("|")
+    for uf, nome in [estado.split(":")]
+    for chave in (uf, nome)
+}
+
+
+def destino_entrega(pedido):
+    endereco = pedido.get("shipping_address") or {}
+    estado = str(endereco.get("province") or "").strip()
+    cidade = str(endereco.get("city") or "").strip()
+    return UFS_ENTREGA.get(normalizar_regiao(estado), estado or "Não informado"), cidade
+
+
+def analises_vendas(pedidos, custos):
     from collections import defaultdict
 
-    def normalizar(v):
-        return "".join(c for c in unicodedata.normalize("NFKD", str(v or "").strip().lower()) if not unicodedata.combining(c))
-
-    estados = "AC:Acre|AL:Alagoas|AP:Amapá|AM:Amazonas|BA:Bahia|CE:Ceará|DF:Distrito Federal|ES:Espírito Santo|GO:Goiás|MA:Maranhão|MT:Mato Grosso|MS:Mato Grosso do Sul|MG:Minas Gerais|PA:Pará|PB:Paraíba|PR:Paraná|PE:Pernambuco|PI:Piauí|RJ:Rio de Janeiro|RN:Rio Grande do Norte|RS:Rio Grande do Sul|RO:Rondônia|RR:Roraima|SC:Santa Catarina|SP:São Paulo|SE:Sergipe|TO:Tocantins"
-    ufs = {}
-    for item in estados.split("|"):
-        uf, nome = item.split(":")
-        ufs[normalizar(uf)] = ufs[normalizar(nome)] = nome
+    normalizar = normalizar_regiao
+    ufs = UFS_ENTREGA
     def grupo():
         return {"pedidos":0,"itens":0,"receita":Decimal(0),"receitas":0,"lucro":Decimal(0),"lucros":0,"frete":Decimal(0),"fretes":0,"taxas":Decimal(0),"taxas_count":0,"sem_frete":0,"primeira":None,"ultima":None}
     grupos = {k:defaultdict(grupo) for k in ("clientes","regioes","cidades","pagamentos","envios","parcelas")}
@@ -640,10 +654,7 @@ def analises_vendas(pedidos, custos):
         itens = sum(int(i.get("quantity") or 0) for i in p.get("products") or [])
         data = data_local_pedido(p)
         dia = data.date().isoformat() if data else None
-        address = p.get("shipping_address") or {}
-        estado_raw = str(address.get("province") or "").strip()
-        estado = ufs.get(normalizar(estado_raw), estado_raw or "Não informado")
-        cidade = str(address.get("city") or "").strip()
+        estado, cidade = destino_entrega(p)
         envio = str(p.get("shipping_option") or p.get("shipping") or "").strip()
         if not envio or normalizar(envio) in ("nao informado","no informado"):
             envio = "Retirada" if p.get("shipping_pickup_type") == "pickup" else "Não informado"
@@ -774,6 +785,42 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
     if fim is not None:
         filtros["created_at_max"] = f"{fim}T23:59:59.999999-14:00"
     return filtros
+
+
+@app.get("/me/regioes")
+async def vendas_por_regiao(
+    inicio: date,
+    fim: date,
+    authorization: str = Header(default="")
+):
+    if inicio > fim:
+        raise HTTPException(422, "Selecione um intervalo válido")
+    integracao = await integracao_do_usuario(authorization, None)
+    fim = min(fim, datetime.now(FUSO_BRASIL).date())
+    estados = {}
+    pedidos = await consultar_pedidos_com_pagamentos(integracao, filtros_periodo_pedidos(inicio, fim)) if inicio <= fim else []
+    for pedido in pedidos_validos(pedidos):
+        data = data_local_pedido(pedido)
+        if data is None or not inicio <= data.date() <= fim:
+            continue
+        estado, cidade = destino_entrega(pedido)
+        grupo = estados.setdefault(estado, {"nome": estado, "pedidos": 0, "receita": Decimal("0"), "parcial": False, "cidades": {}})
+        municipio = grupo["cidades"].setdefault(normalizar_regiao(cidade), {
+            "nome": cidade or "Cidade não informada", "pedidos": 0, "receita": Decimal("0"), "parcial": False,
+        })
+        recebido = receita_confirmada(pedido)
+        for item in (grupo, municipio):
+            item["pedidos"] += 1
+            if recebido is None:
+                item["parcial"] = True
+            else:
+                item["receita"] += recebido
+    return {"estados": [
+        {**grupo, "receita": dinheiro(grupo["receita"]), "cidades": [
+            {**cidade, "receita": dinheiro(cidade["receita"])} for cidade in grupo["cidades"].values()
+        ]}
+        for grupo in estados.values()
+    ]}
 
 
 @app.get("/me/produtos/vendas")
