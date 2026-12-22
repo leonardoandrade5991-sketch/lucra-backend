@@ -595,6 +595,21 @@ def resultado_do_pedido(pedido, custos):
 
 
 
+def metodo_pagamento(p):
+    metodos = {"pix":"Pix","credit_card":"Cartão de crédito","credit card":"Cartão de crédito","debit_card":"Cartão de débito","debit card":"Cartão de débito","boleto":"Boleto","wire_transfer":"Transferência","bank_debit":"Débito bancário","wallet":"Carteira digital","cash":"Dinheiro","ticket":"Pagamento em dinheiro","manual":"Manual","custom":"Personalizado","internal":"Interno","other":"Outros"}
+
+    def normalizar(valor):
+        return str(valor or "").strip().casefold()
+
+    transacoes = [t for t in p.get("transactions") or [] if t.get("status") in ("paid","partially_refunded")]
+    tipos = {metodos.get(normalizar((t.get("payment_method") or {}).get("type")), "Não informado") for t in transacoes}
+    if len(tipos) > 1 or p.get("gateway") == "multiple":
+        return "Múltiplas formas"
+    if tipos and "Não informado" not in tipos:
+        return next(iter(tipos))
+    return metodos.get(normalizar((p.get("payment_details") or {}).get("method")), "Não informado")
+
+
 def analises_vendas(pedidos, custos):
     import unicodedata
     from collections import defaultdict
@@ -607,16 +622,6 @@ def analises_vendas(pedidos, custos):
     for item in estados.split("|"):
         uf, nome = item.split(":")
         ufs[normalizar(uf)] = ufs[normalizar(nome)] = nome
-    metodos = {"pix":"Pix","credit_card":"Cartão de crédito","credit card":"Cartão de crédito","debit_card":"Cartão de débito","debit card":"Cartão de débito","boleto":"Boleto","wire_transfer":"Transferência","bank_debit":"Débito bancário","wallet":"Carteira digital","cash":"Dinheiro","ticket":"Pagamento em dinheiro","manual":"Manual","custom":"Personalizado","internal":"Interno","other":"Outros"}
-    def metodo(p):
-        transacoes = [t for t in p.get("transactions") or [] if t.get("status") in ("paid","partially_refunded")]
-        tipos = {metodos.get(normalizar((t.get("payment_method") or {}).get("type")), "Não informado") for t in transacoes}
-        if len(tipos) > 1 or p.get("gateway") == "multiple":
-            return "Múltiplas formas"
-        if tipos and "Não informado" not in tipos:
-            return next(iter(tipos))
-        return metodos.get(normalizar((p.get("payment_details") or {}).get("method")), "Não informado")
-
     def grupo():
         return {"pedidos":0,"itens":0,"receita":Decimal(0),"receitas":0,"lucro":Decimal(0),"lucros":0,"frete":Decimal(0),"fretes":0,"taxas":Decimal(0),"taxas_count":0,"sem_frete":0,"primeira":None,"ultima":None}
     grupos = {k:defaultdict(grupo) for k in ("clientes","regioes","cidades","pagamentos","envios","parcelas")}
@@ -641,7 +646,7 @@ def analises_vendas(pedidos, custos):
         identidade = cliente.get("id")
         email = str(cliente.get("email") or p.get("contact_email") or "").strip().lower()
         identidade = ("id:"+str(identidade)) if identidade else (("email:"+email) if email else None)
-        pagamento = metodo(p)
+        pagamento = metodo_pagamento(p)
         chaves = {"regioes":estado,"cidades":(normalizar(cidade),estado),"pagamentos":pagamento,"envios":envio}
         if identidade:
             chaves["clientes"] = identidade
@@ -705,7 +710,7 @@ def analises_vendas(pedidos, custos):
     resposta["pedidos_sem_cliente"] = sem_cliente
     return resposta
 
-async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indisponivel=False, incluir_analises=False):
+async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indisponivel=False, incluir_analises=False, detalhes=None):
     calculados = []
     pendencias = []
     custos = {}
@@ -723,11 +728,13 @@ async def resumo_resultado(integracao, pedidos, catalogo=None, catalogo_indispon
         }
     for pedido in pedidos:
         resultado, motivo = resultado_do_pedido(pedido, custos)
+        if catalogo_indisponivel and motivo == "Item sem custo cadastrado no catálogo":
+            motivo = "Catálogo de custos indisponível"
+        if detalhes is not None:
+            detalhes[pedido.get("id")] = (dinheiro(resultado) if resultado is not None else None, motivo)
         if resultado is not None:
             calculados.append(resultado)
         elif len(pendencias) < 10:
-            if catalogo_indisponivel and motivo == "Item sem custo cadastrado no catálogo":
-                motivo = "Catálogo de custos indisponível"
             pendencias.append({"numero": pedido.get("number"), "motivo": motivo})
 
     total = sum(calculados, Decimal("0"))
@@ -768,6 +775,7 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
 async def meus_pedidos(
     mes: str = Query(...),
     loja_id: str = Query(default=None),
+    lista_completa: bool = Query(default=False),
     authorization: str = Header(default="")
 ):
     validar_mes(mes)
@@ -783,7 +791,22 @@ async def meus_pedidos(
     )
     resumo = resumo_pedidos(pedidos, integracao["store_id"], mes)
     selecionados = [p for p in pedidos_validos(pedidos) if pertence_ao_mes(p, mes)]
-    resumo.update(await resumo_resultado(integracao, selecionados, incluir_analises=True))
+    detalhes = {} if lista_completa else None
+    resumo.update(await resumo_resultado(integracao, selecionados, incluir_analises=not lista_completa, detalhes=detalhes))
+    if lista_completa:
+        lista = []
+        for pedido in pedidos:
+            if not pertence_ao_mes(pedido, mes):
+                continue
+            item = pedido_formatado(pedido)
+            resultado, motivo = detalhes.get(item["id"], (None, None))
+            estorno = sum((valor_transacao_brl(t.get("refunded_amount")) or Decimal("0")
+                           for t in pedido.get("transactions") or []), Decimal("0"))
+            item.update(status_pedido=pedido.get("status"), forma_pagamento=metodo_pagamento(pedido),
+                        valor_estornado=dinheiro(estorno) if estorno > 0 else None,
+                        lucro_pedido=resultado, lucro_pendencia=motivo)
+            lista.append(item)
+        resumo["pedidos"] = sorted(lista, key=lambda item: item["data"], reverse=True)
     return resumo
 
 async def integracao_do_usuario(authorization, loja_id):
