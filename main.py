@@ -501,6 +501,26 @@ def valor_transacao_brl(valor):
     return decimal_opcional(valor.get("value"))
 
 
+def taxa_transacao_confirmada(pedido, transacao):
+    informacoes = transacao.get("info") or {}
+    metodo = transacao.get("payment_method") or {}
+    manual = metodo.get("type") in ("manual", "custom", "internal") or (
+        metodo.get("type") in ("cash", "other")
+        and not transacao.get("payment_provider_id")
+        and not informacoes.get("external_id")
+    )
+    manual_misto = (
+        pedido.get("gateway") == "multiple"
+        and metodo.get("type") == metodo.get("id") == "other"
+        and not informacoes.get("external_id")
+    )
+    cobrancas = informacoes.get("merchant_charges")
+    taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas] if isinstance(cobrancas, list) else []
+    if any(taxa is None for taxa in taxas) or (not taxas and not (manual or manual_misto)):
+        return None
+    return sum(taxas, Decimal("0"))
+
+
 def pagamento_confirmado(pedido):
     status = pedido.get("payment_status")
     if status not in ("paid", "partially_refunded") or pedido.get("status") == "cancelled":
@@ -527,18 +547,6 @@ def pagamento_confirmado(pedido):
     taxas_totais = Decimal("0")
     faltam_taxas = False
     for transacao in transacoes:
-        informacoes = transacao.get("info") or {}
-        metodo = transacao.get("payment_method") or {}
-        manual = metodo.get("type") in ("manual", "custom", "internal") or (
-            metodo.get("type") in ("cash", "other")
-            and not transacao.get("payment_provider_id")
-            and not informacoes.get("external_id")
-        )
-        manual_misto = (
-            pedido.get("gateway") == "multiple"
-            and metodo.get("type") == metodo.get("id") == "other"
-            and not informacoes.get("external_id")
-        )
         capturado = valor_transacao_brl(transacao.get("captured_amount"))
         estornado = valor_transacao_brl(transacao.get("refunded_amount"))
         if estornado is None and transacao.get("status") == "paid":
@@ -548,12 +556,11 @@ def pagamento_confirmado(pedido):
         capturas += capturado
         estornos += estornado
 
-        cobrancas = informacoes.get("merchant_charges")
-        taxas = [valor_transacao_brl(c.get("amount")) for c in cobrancas] if isinstance(cobrancas, list) else []
-        if any(taxa is None for taxa in taxas) or (not taxas and not (manual or manual_misto)):
+        taxa = taxa_transacao_confirmada(pedido, transacao)
+        if taxa is None:
             faltam_taxas = True
         else:
-            taxas_totais += sum(taxas)
+            taxas_totais += taxa
 
     if status == "partially_refunded" and not estornos:
         return None, None, "Valor do estorno parcial indisponível"
@@ -600,19 +607,22 @@ def resultado_do_pedido(pedido, custos):
 
 
 
-def metodo_pagamento(p):
-    metodos = {"pix":"Pix","credit_card":"Cartão de crédito","credit card":"Cartão de crédito","debit_card":"Cartão de débito","debit card":"Cartão de débito","boleto":"Boleto","wire_transfer":"Transferência","bank_debit":"Débito bancário","wallet":"Carteira digital","cash":"Dinheiro","ticket":"Pagamento em dinheiro","manual":"Manual","custom":"Personalizado","internal":"Interno","other":"Outros"}
+MEIOS_PAGAMENTO = {"pix":"Pix","credit_card":"Cartão de crédito","credit card":"Cartão de crédito","debit_card":"Cartão de débito","debit card":"Cartão de débito","boleto":"Boleto","wire_transfer":"Transferência","bank_debit":"Débito bancário","wallet":"Carteira digital","cash":"Dinheiro","ticket":"Pagamento em dinheiro","manual":"Manual","custom":"Personalizado","internal":"Interno","other":"Outros"}
 
-    def normalizar(valor):
-        return str(valor or "").strip().casefold()
+
+def nome_meio_pagamento(valor):
+    return MEIOS_PAGAMENTO.get(str(valor or "").strip().casefold(), "Não informado")
+
+
+def metodo_pagamento(p):
 
     transacoes = [t for t in p.get("transactions") or [] if t.get("status") in ("paid","partially_refunded")]
-    tipos = {metodos.get(normalizar((t.get("payment_method") or {}).get("type")), "Não informado") for t in transacoes}
+    tipos = {nome_meio_pagamento((t.get("payment_method") or {}).get("type")) for t in transacoes}
     if len(tipos) > 1 or p.get("gateway") == "multiple":
         return "Múltiplas formas"
     if tipos and "Não informado" not in tipos:
         return next(iter(tipos))
-    return metodos.get(normalizar((p.get("payment_details") or {}).get("method")), "Não informado")
+    return nome_meio_pagamento((p.get("payment_details") or {}).get("method"))
 
 
 def normalizar_regiao(v):
@@ -785,6 +795,110 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
     if fim is not None:
         filtros["created_at_max"] = f"{fim}T23:59:59.999999-14:00"
     return filtros
+
+
+def resumo_meios_pagamento(pedidos):
+    zero = Decimal("0")
+    grupos = {}
+    bruto = taxas = liquido = estornado_total = zero
+    faltam_valores = faltam_taxas = faltam_liquidos = 0
+
+    for pedido in pedidos:
+        recebido, taxa_pedido, _ = pagamento_confirmado(pedido)
+        parcelas_pedido = (pedido.get("payment_details") or {}).get("installments")
+        transacoes = [t for t in pedido.get("transactions") or []
+                      if t.get("status") in ("paid", "partially_refunded", "refunded")]
+        partes = []
+        estorno_pedido = zero
+        valor_atribuido = zero
+        for transacao in transacoes:
+            metodo = transacao.get("payment_method") or {}
+            info = transacao.get("info") or {}
+            nome = nome_meio_pagamento(metodo.get("type") or metodo.get("id"))
+            if nome == "Outros" and pedido.get("gateway") == "multiple" and metodo.get("id") == "other" and not info.get("external_id"):
+                nome = "Manual"
+            captura = valor_transacao_brl(transacao.get("captured_amount"))
+            estorno = valor_transacao_brl(transacao.get("refunded_amount"))
+            if estorno is None and transacao.get("status") == "paid":
+                estorno = zero
+            valor = captura - estorno if captura is not None and estorno is not None and estorno <= captura else None
+            parcelas = info.get("installments") or transacao.get("installments")
+            if parcelas is None and len(transacoes) == 1:
+                parcelas = parcelas_pedido
+            if valor is not None:
+                valor_atribuido += valor
+                estorno_pedido += estorno
+            partes.append((nome, valor, taxa_transacao_confirmada(pedido, transacao), parcelas))
+        if not partes:
+            nome = metodo_pagamento(pedido)
+            if nome == "Não informado" and pedido.get("gateway") in ("not-provided", "internal") and recebido is not None:
+                nome = "Manual"
+            partes.append((nome, recebido if recebido is not None else receita_confirmada(pedido), taxa_pedido, parcelas_pedido))
+        elif recebido is not None and recebido > valor_atribuido:
+            partes.append(("Não informado", recebido - valor_atribuido, None, None))
+
+        if recebido is None:
+            faltam_valores += 1
+        else:
+            bruto += recebido + estorno_pedido
+            estornado_total += estorno_pedido
+        conhecidas = [taxa for _, _, taxa, _ in partes if taxa is not None]
+        taxas += sum(conhecidas, zero)
+        faltam_taxas += int(taxa_pedido is None)
+        if recebido is not None and taxa_pedido is not None:
+            liquido += recebido - taxa_pedido
+        else:
+            faltam_liquidos += 1
+
+        meios_do_pedido = set()
+        parcelas_do_pedido = set()
+        for nome, valor, taxa, parcelas in partes:
+            grupo = grupos.setdefault(nome, {"nome": nome, "pedidos": 0, "recebido": zero, "taxas": zero,
+                                             "valor_parcial": False, "taxas_parciais": False, "parcelas": {}})
+            if nome not in meios_do_pedido:
+                grupo["pedidos"] += 1
+                meios_do_pedido.add(nome)
+            if valor is None:
+                grupo["valor_parcial"] = True
+            else:
+                grupo["recebido"] += valor
+            if taxa is None:
+                grupo["taxas_parciais"] = True
+            else:
+                grupo["taxas"] += taxa
+            if nome == "Cartão de crédito":
+                chave = str(parcelas or "").strip()
+                if not chave.isdecimal() or int(chave) < 1:
+                    chave = "Não informado"
+                else:
+                    chave = f"{int(chave)}x"
+                if chave not in parcelas_do_pedido:
+                    grupo["parcelas"][chave] = grupo["parcelas"].get(chave, 0) + 1
+                    parcelas_do_pedido.add(chave)
+
+    return {
+        "pedidos": len(pedidos), "recebido": dinheiro(bruto), "estornos": dinheiro(estornado_total),
+        "taxas": dinheiro(taxas), "liquido": dinheiro(liquido),
+        "recebido_parcial": bool(faltam_valores), "taxas_parciais": bool(faltam_taxas),
+        "liquido_parcial": bool(faltam_liquidos),
+        "liquido_disponivel": len(pedidos) > faltam_liquidos or not pedidos,
+        "meios": [{**grupo, "recebido": dinheiro(grupo["recebido"]), "taxas": dinheiro(grupo["taxas"])} for grupo in grupos.values()],
+    }
+
+
+@app.get("/me/pagamentos")
+async def pagamentos_do_periodo(inicio: date, fim: date, authorization: str = Header(default="")):
+    if inicio > fim:
+        raise HTTPException(422, "Selecione um intervalo válido")
+    integracao = await integracao_do_usuario(authorization, None)
+    fim = min(fim, datetime.now(FUSO_BRASIL).date())
+    pedidos = await consultar_pedidos_com_pagamentos(integracao, filtros_periodo_pedidos(inicio, fim)) if inicio <= fim else []
+    selecionados = []
+    for pedido in pedidos_validos(pedidos):
+        data = data_local_pedido(pedido)
+        if data is not None and inicio <= data.date() <= fim:
+            selecionados.append(pedido)
+    return resumo_meios_pagamento(selecionados)
 
 
 @app.get("/me/regioes")
