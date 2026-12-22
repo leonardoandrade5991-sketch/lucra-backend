@@ -1,3 +1,6 @@
+import asyncio
+from time import monotonic
+from fastapi.responses import JSONResponse
 import os
 import re
 import secrets
@@ -821,12 +824,50 @@ async def meus_pedidos(
         resumo["pedidos"] = sorted(lista, key=lambda item: item["data"], reverse=True)
     return resumo
 
+consultas_clientes = {}
+
+
+async def carregar_historico_clientes(integracao):
+    historico = await asyncio.wait_for(montar_historico_clientes(integracao), timeout=240)
+    return monotonic(), historico
+
+
 @app.get("/me/clientes")
 async def meus_clientes(
     loja_id: str = Query(default=None),
+    acompanhamento: bool = Query(default=False),
+    atualizar: bool = Query(default=False),
     authorization: str = Header(default="")
 ):
     integracao = await integracao_do_usuario(authorization, loja_id)
+    chave = str(integracao["store_id"])
+    consulta = consultas_clientes.get(chave)
+    if consulta is not None and consulta.done():
+        try:
+            atualizado_em, _ = consulta.result()
+        except Exception:
+            consultas_clientes.pop(chave, None)
+            if not atualizar:
+                raise HTTPException(502, "Falha ao sincronizar o histórico de clientes")
+            consulta = None
+        else:
+            if atualizar or monotonic() - atualizado_em >= 300:
+                consulta = None
+    if consulta is None:
+        consulta = asyncio.create_task(carregar_historico_clientes(integracao))
+        consulta.add_done_callback(lambda tarefa: tarefa.exception() if not tarefa.cancelled() else None)
+        consultas_clientes[chave] = consulta
+    if acompanhamento and not consulta.done():
+        return JSONResponse({"sincronizando": True}, status_code=202,
+                            headers={"Cache-Control": "no-store"})
+    try:
+        _, historico = await asyncio.shield(consulta)
+    except Exception:
+        raise HTTPException(502, "Falha ao sincronizar o histórico de clientes")
+    return historico
+
+
+async def montar_historico_clientes(integracao):
     pedidos = pedidos_validos(await consultar_pedidos_com_pagamentos(
         integracao, filtros_periodo_pedidos()
     ))
