@@ -821,6 +821,43 @@ async def meus_pedidos(
         resumo["pedidos"] = sorted(lista, key=lambda item: item["data"], reverse=True)
     return resumo
 
+@app.get("/me/clientes")
+async def meus_clientes(
+    loja_id: str = Query(default=None),
+    authorization: str = Header(default="")
+):
+    integracao = await integracao_do_usuario(authorization, loja_id)
+    pedidos = pedidos_validos(await consultar_pedidos_com_pagamentos(
+        integracao, filtros_periodo_pedidos()
+    ))
+    detalhes = {}
+    await resumo_resultado(integracao, pedidos, detalhes=detalhes)
+    clientes = {}
+    for pedido in sorted(pedidos, key=data_pedido, reverse=True):
+        cliente_id = (pedido.get("customer") or {}).get("id") or pedido.get("customer_id")
+        if not cliente_id:
+            continue
+        item = pedido_formatado(pedido)
+        lucro, pendencia = detalhes.get(item["id"], (None, None))
+        estorno = sum((valor_transacao_brl(t.get("refunded_amount")) or Decimal("0")
+                       for t in pedido.get("transactions") or []), Decimal("0"))
+        item.update(forma_pagamento=metodo_pagamento(pedido), lucro_pedido=lucro,
+                    lucro_pendencia=pendencia, valor_estornado=dinheiro(estorno) if estorno > 0 else None)
+        cliente = clientes.setdefault(str(cliente_id), {
+            "id": str(cliente_id), "nome": item["cliente"], "ultima_compra": item["data"],
+            "pedidos": [], "total": Decimal("0"), "total_parcial": False,
+        })
+        cliente["pedidos"].append(item)
+        if item["valor_pago"] is None:
+            cliente["total_parcial"] = True
+        else:
+            cliente["total"] += numero(item["valor_pago"])
+    return {"clientes": [
+        {**cliente, "total": dinheiro(cliente["total"])}
+        for cliente in clientes.values()
+    ]}
+
+
 async def integracao_do_usuario(authorization, loja_id):
     usuario_id = await usuario_autenticado(authorization)
     lojas = lojas_do_usuario(usuario_id)
