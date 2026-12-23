@@ -797,6 +797,18 @@ def filtros_periodo_pedidos(inicio=None, fim=None):
     return filtros
 
 
+def quantidade_parcelas(*valores):
+    for valor in valores:
+        if isinstance(valor, dict):
+            valor = valor.get("quantity")
+        numero = str(valor or "").strip()
+        if numero.isascii() and numero.isdecimal() and len(numero) <= 9:
+            quantidade = int(numero)
+            if quantidade > 0:
+                return quantidade
+    return None
+
+
 def resumo_meios_pagamento(pedidos):
     zero = Decimal("0")
     grupos = {}
@@ -822,9 +834,10 @@ def resumo_meios_pagamento(pedidos):
             if estorno is None and transacao.get("status") == "paid":
                 estorno = zero
             valor = captura - estorno if captura is not None and estorno is not None and estorno <= captura else None
-            parcelas = info.get("installments") or transacao.get("installments")
-            if parcelas is None and len(transacoes) == 1:
-                parcelas = parcelas_pedido
+            parcelas = quantidade_parcelas(
+                info.get("installments"), transacao.get("installments"),
+                parcelas_pedido if len(transacoes) == 1 else None,
+            )
             if valor is not None:
                 valor_atribuido += valor
                 estorno_pedido += estorno
@@ -867,11 +880,8 @@ def resumo_meios_pagamento(pedidos):
             else:
                 grupo["taxas"] += taxa
             if nome == "Cartão de crédito":
-                chave = str(parcelas or "").strip()
-                if not chave.isdecimal() or int(chave) < 1:
-                    chave = "Não informado"
-                else:
-                    chave = f"{int(chave)}x"
+                quantidade = quantidade_parcelas(parcelas)
+                chave = f"{quantidade}x" if quantidade else "Não informado"
                 if chave not in parcelas_do_pedido:
                     grupo["parcelas"][chave] = grupo["parcelas"].get(chave, 0) + 1
                     parcelas_do_pedido.add(chave)
@@ -2002,3 +2012,4 @@ async def meu_dashboard(
         "pedidos_com_data_invalida":
             datas_invalidas
     }
+
