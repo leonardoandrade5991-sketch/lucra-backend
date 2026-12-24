@@ -1004,10 +1004,10 @@ async def vendas_por_produto(
 
 
 def resumo_dias_da_semana(pedidos, inicio, fim):
-    datas = [data.date() for pedido in pedidos_validos(pedidos)
+    datas = [data for pedido in pedidos_validos(pedidos)
              if (data := data_local_pedido(pedido)) is not None
              and data.date() <= fim and (inicio is None or data.date() >= inicio)]
-    inicio = inicio or min(datas, default=None)
+    inicio = inicio or (min(datas).date() if datas else None)
     totais = [0] * 7
     dias = [0] * 7
     if inicio is not None and inicio <= fim:
@@ -1015,11 +1015,14 @@ def resumo_dias_da_semana(pedidos, inicio, fim):
         dias = [semanas] * 7
         for deslocamento in range(resto):
             dias[(inicio.weekday() + deslocamento) % 7] += 1
+    horarios = [0] * 6
     for data in datas:
         totais[data.weekday()] += 1
+        horarios[data.hour // 4] += 1
     return {
         "inicio": inicio,
         "fim": fim,
+        "horarios": horarios,
         "dias": [{"pedidos": total, "ocorrencias": ocorrencias}
                  for total, ocorrencias in zip(totais, dias)],
     }
