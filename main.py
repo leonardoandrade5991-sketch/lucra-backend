@@ -1003,6 +1003,53 @@ async def vendas_por_produto(
     return {"unidades": vendas}
 
 
+def resumo_dias_da_semana(pedidos, inicio, fim):
+    datas = [data.date() for pedido in pedidos_validos(pedidos)
+             if (data := data_local_pedido(pedido)) is not None
+             and data.date() <= fim and (inicio is None or data.date() >= inicio)]
+    inicio = inicio or min(datas, default=None)
+    totais = [0] * 7
+    dias = [0] * 7
+    if inicio is not None and inicio <= fim:
+        semanas, resto = divmod((fim - inicio).days + 1, 7)
+        dias = [semanas] * 7
+        for deslocamento in range(resto):
+            dias[(inicio.weekday() + deslocamento) % 7] += 1
+    for data in datas:
+        totais[data.weekday()] += 1
+    return {
+        "inicio": inicio,
+        "fim": fim,
+        "dias": [{"pedidos": total, "ocorrencias": ocorrencias}
+                 for total, ocorrencias in zip(totais, dias)],
+    }
+
+
+@app.get("/me/desempenho/dias-da-semana")
+async def desempenho_dias_da_semana(
+    mes: str = Query(default=None), authorization: str = Header(default="")
+):
+    integracao = await integracao_do_usuario(authorization, None)
+    hoje = datetime.now(FUSO_BRASIL).date()
+    inicio = None
+    fim = hoje - timedelta(days=1)
+    if mes is not None:
+        validar_mes(mes)
+        ano, numero_mes = map(int, mes.split("-"))
+        if ano < 1:
+            raise HTTPException(422, "Ano inválido")
+        inicio = date(ano, numero_mes, 1)
+        if inicio > hoje:
+            raise HTTPException(422, "Selecione o mês atual ou um mês anterior")
+        fim = min(fim, date(ano, numero_mes, monthrange(ano, numero_mes)[1]))
+    pedidos = []
+    if inicio is None or inicio <= fim:
+        filtros = filtros_periodo_pedidos(inicio, fim)
+        filtros["fields"] = "id,created_at,payment_status,status"
+        pedidos = await consultar_pedidos(integracao, filtros)
+    return resumo_dias_da_semana(pedidos, inicio, fim)
+
+
 @app.get("/me/pedidos")
 async def meus_pedidos(
     mes: str = Query(default=None),
