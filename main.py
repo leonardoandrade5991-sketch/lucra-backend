@@ -2029,6 +2029,15 @@ async def meu_dashboard(
     ]
 
     mais_vendidos = resultado_ranking(ranking)
+    estados = {}
+    for pedido, _ in selecionados:
+        estado, _ = destino_entrega(pedido)
+        if estado in UFS_ENTREGA.values():
+            estados[estado] = estados.get(estado, 0) + 1
+    ranking_estados = [
+        {"estado": estado, "pedidos": pedidos}
+        for estado, pedidos in sorted(estados.items(), key=lambda item: (-item[1], item[0]))[:5]
+    ]
 
     quantidade_pedidos = len(selecionados)
 
@@ -2083,6 +2092,7 @@ async def meu_dashboard(
         "vendas_diarias": grafico,
 
         "produtos_mais_vendidos": mais_vendidos,
+        "estados_mais_compraram": ranking_estados,
 
         "pedidos_com_data_invalida":
             datas_invalidas
