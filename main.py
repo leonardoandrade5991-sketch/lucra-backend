@@ -1053,6 +1053,30 @@ async def desempenho_dias_da_semana(
     return resumo_dias_da_semana(pedidos, inicio, fim)
 
 
+def resumo_frete_gratis(pedidos):
+    quantidade = custos_informados = 0
+    total = Decimal("0")
+    for pedido in pedidos:
+        tipo = pedido.get("shipping_pickup_type")
+        modalidade = normalizar_regiao(str(pedido.get("shipping_option") or pedido.get("shipping") or ""))
+        if tipo == "pickup" or modalidade.startswith(("retirada", "retirar")):
+            continue
+        if tipo != "ship" and modalidade in ("", "nao informado", "no informado"):
+            continue
+        if decimal_opcional(pedido.get("shipping_cost_customer")) != 0:
+            continue
+        quantidade += 1
+        custo = decimal_opcional(pedido.get("shipping_cost_owner"))
+        if custo is not None and custo.is_finite() and custo > 0:
+            custos_informados += 1
+            total += custo
+    return {
+        "pedidos": quantidade,
+        "custos_informados": custos_informados,
+        "custo_total": dinheiro(total) if custos_informados or not quantidade else None,
+    }
+
+
 @app.get("/me/pedidos")
 async def meus_pedidos(
     mes: str = Query(default=None),
@@ -1090,6 +1114,7 @@ async def meus_pedidos(
     detalhes = {} if lista_completa else None
     resumo.update(await resumo_resultado(integracao, selecionados, incluir_analises=not lista_completa, detalhes=detalhes))
     if lista_completa:
+        resumo["frete_gratis"] = resumo_frete_gratis(selecionados)
         lista = []
         for pedido in (selecionados if intervalo else pedidos_do_periodo):
             item = pedido_formatado(pedido)
